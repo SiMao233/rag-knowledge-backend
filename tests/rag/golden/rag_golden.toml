@@ -1,4 +1,4 @@
-# RAG Golden Dataset —— 固定测试集（40 题）
+# RAG Golden Dataset —— 固定测试集（39 题）
 #
 # 用途：任何改动 Chunking / Embedding / Retriever / Reranker / Query Rewrite 之后，
 # 用同一套题目重新跑评测，判断「变好还是变差」（用法见 tests/rag/README.md）。
@@ -15,16 +15,21 @@
 
 version = 1
 
-# 回归门禁阈值（baseline，2026-09-21 首次实测后校准）
+# 回归门禁阈值（baseline，2026-09-28 数据集变更后重新校准）
 #
-# 实测（默认配置：hybrid 开 / rerank 关 / rewrite 关；40 题）：
-#   hit@5 = 0.882   evidence_recall@5 = 0.868   mrr = 0.805
+# 实测（默认配置：hybrid 开 / rerank 关 / rewrite 关；39 题）：
+#   hit@5 = 0.879   evidence_recall@5 = 0.864   mrr = 0.799
 # 门禁 = 实测约 -10% 余量：用于吸收 embedding / 网关抖动与数据集的小幅调整，
 # 但仍能抓住真实退化（例如切分改动导致 -20%）。
 #
+# 校准历史：
+# - 2026-09-21 首次校准（40 题）：实测 hit@5 0.882 / evid@5 0.868 / mrr 0.805；
+# - 2026-09-28 数据集更新（40 → 39 题，分块验证库语料变更）：实测值几乎持平
+#   （-0.003 ~ -0.006），门禁数值**无需调整**（仍符合 -10% 余量设计）。
+#
 # 约定（改阈值/改数据集前请先读这段）：
 # - 只要求「不低于门禁」，**不要求指标必须提升** —— 这是回归门禁，不是性能目标；
-# - `hit@1` 实测 0.735，**不加入硬门禁**，但保留在报告与对比表中观察；
+# - `hit@1` 实测 0.727，**不加入硬门禁**，但保留在报告与对比表中观察；
 # - ⚠️ 一旦 rerank / rewrite / embedding 模型 / 切分参数 / 本数据集发生实质变化，
 #   必须先重新实测（`--tag` 标注变化）→ 再校准阈值 → 再更新 baseline；
 #   否则门禁会误报：这些开关会显著改变指标数值。
@@ -407,65 +412,64 @@ expected_answer = "根据当前知识库，我无法确认这个问题。"
 notes = "说明.txt 里仅提到了解 Java 与 MySQL 基础操作，没有索引优化内容"
 
 # ============================================================================
-# 数据集 2：分块验证库（含 docx 文档，4 文档 / 5 切块）
-# 用途：覆盖 docx 解析与单块文档，同时验证跨知识库的评测隔离
+# 数据集 2：分块验证库（2 文档 / 3 切块）
+# 用途：覆盖「单块文档 + 同库多文档」与跨知识库的评测隔离
+# ⚠️ 2026-09-28 语料变更：原为 4 文档 / 5 切块（含 2 个 docx），该 2 个 docx
+#    （关于乐堡隐私协议说明 / 营销管理系统后台需求说明）已删除，
+#    原 fact-08 / kw-05 / pn-06 / mt-05 / ana-05 依赖其内容，随之一并移除。
+#    现库内语料：员工手册.txt(1 切块) + 说明.txt(2 切块)。
 # ============================================================================
 [[datasets]]
 name = "分块验证库"
 knowledge_base_id = "e97a1befd1594f2c9f4a529628b269fe"
 
 [[datasets.questions]]
-id = "fact-08"
-category = "simple_fact"
-question = "乐堡小程序里哪些能力必须绑定手机号才能使用？"
-expected_answer = "扫码领奖/积分、积分商城/秒杀/礼品兑换、优惠券领取与使用、会员任务、H5 活动跳转等"
-expected_answer_points = ["扫码领奖", "优惠券"]
-expected_source = ["关于乐堡隐私协议说明.docx"]
-expected_evidence = ["必须绑定手机号才能用的能力，主要集中在"]
-
-[[datasets.questions]]
-id = "kw-05"
+id = "kw-06"
 category = "keyword"
-question = "任务配置里新增的 isOpenBeauty 字段是做什么用的？"
-expected_answer = "用于控制是否开启美容师查看"
-expected_answer_points = ["isOpenBeauty"]
-expected_source = ["营销管理系统后台需求说明.docx"]
-expected_evidence = ["任务配置中增加是否开启美容师查看isOpenBeauty"]
+question = "说明文档里提到开发了多少个自定义组件？"
+expected_answer = "自定义组件 15 个"
+expected_answer_points = ["15 个"]
+expected_source = ["说明.txt"]
+expected_evidence = ["自定义组件 15 个"]
+notes = "说明.txt seq=1；与「内置 ECharts 组件 5 个」同句，测关键词路的数字精确召回"
 
 [[datasets.questions]]
-id = "pn-06"
+id = "pn-07"
 category = "proper_noun"
-question = "营销后台管理系统任务中心在需求里的简称是什么？"
-expected_answer = "gue"
-expected_answer_points = ["gue"]
-expected_source = ["营销管理系统后台需求说明.docx"]
-expected_evidence = ["营销后台管理系统任务中心（gue）功能调整"]
+question = "说明文档里提到目前参与的是哪个客户的项目？"
+expected_answer = "嘉士伯"
+expected_answer_points = ["嘉士伯"]
+expected_source = ["说明.txt"]
+expected_evidence = ["目前在嘉士伯项目中，负责多个品牌微信小程序开发"]
+notes = "说明.txt seq=2；专有名词，测语义召回"
 
 [[datasets.questions]]
-id = "mt-05"
+id = "mt-06"
 category = "multi_turn"
-question = "预览普通页面和 Tab 切换需要先授权吗？"
-expected_answer = "不需要，普通页面浏览、Tab 切换属于相对宽松、不受限的能力"
-expected_answer_points = ["不受限"]
-expected_source = ["关于乐堡隐私协议说明.docx"]
-expected_evidence = ["普通页面浏览、Tab 切换"]
+question = "那权限校验用的是哪个中间件？"
+expected_answer = "require_permissions"
+expected_answer_points = ["require_permissions"]
+expected_source = ["说明.txt"]
+expected_evidence = ["中间件 require_permissions，保护管理接口"]
 history = [
-    ["user", "乐堡小程序里哪些能力必须绑定手机号？"],
-    ["assistant", "扫码领奖、积分商城、优惠券领取、会员任务等核心营销能力都需要授权。"],
+    ["user", "学习路线里权限管理阶段做什么？"],
+    ["assistant", "system/permission：权限点列表 + 角色分配权限。"],
 ]
+notes = "说明.txt seq=2 的阶段表；问题自足，但承接历史语境"
 
 [[datasets.questions]]
-id = "ana-05"
+id = "ana-06"
 category = "anaphora"
-question = "这个是怎么规定的？"
-expected_answer = "必须绑定手机号才能用的能力主要集中在扫码领奖/积分、积分商城、优惠券等营销链路"
-expected_answer_points = ["绑定手机号"]
-expected_source = ["关于乐堡隐私协议说明.docx"]
-expected_evidence = ["必须绑定手机号才能用的能力，主要集中在"]
+question = "那这个是多少？"
+expected_answer = "组件体积减少约 70%"
+expected_answer_points = ["70%"]
+expected_source = ["说明.txt"]
+expected_evidence = ["组件体积减少约 70%"]
 history = [
-    ["user", "乐堡小程序里哪些能力需要先绑定手机号？"],
-    ["assistant", "主要是扫码、积分、优惠券与会员任务这类营销能力。"],
+    ["user", "组件体积优化得怎么样？"],
+    ["assistant", "通过优化组件加载与打包策略，体积有明显下降。"],
 ]
+notes = "纯指代题：改写前几乎不可能命中，改写后应变成「组件体积减少多少」"
 
 [[datasets.questions]]
 id = "na-06"
@@ -473,4 +477,4 @@ category = "no_answer"
 question = "员工持股计划的参与条件是什么？"
 expected_behavior = "abstain"
 expected_answer = "根据当前知识库，我无法确认这个问题。"
-notes = "该库只有隐私协议与需求说明，无股权相关内容"
+notes = "该库语料为员工手册节选（考勤/休假/薪酬）+ 个人说明，均无股权相关内容"
