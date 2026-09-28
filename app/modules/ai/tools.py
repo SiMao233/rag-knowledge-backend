@@ -18,7 +18,7 @@
 
 from langchain_core.tools import tool
 
-from app.modules.ai.grounding import NO_EVIDENCE_TOOL_TEXT
+from app.modules.ai.rag.grounding import NO_EVIDENCE_TOOL_TEXT
 
 
 def build_tools(config: dict, cited: dict[str, int] | None = None) -> list:
@@ -51,7 +51,7 @@ def _knowledge_retrieval_tool(config: dict, cited: dict[str, int]):
         """从 Agent 绑定的知识库中检索与问题相关的资料片段，返回参考资料文本；无结果返回空串。"""
         # 延迟导入：避免模块导入期的循环依赖
         from app.core.database import AsyncSessionLocal
-        from app.modules.ai.retrieval import build_sources, format_context, retrieve_hits
+        from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 
         async with AsyncSessionLocal() as db:
             hits = await retrieve_hits(db, config, query)

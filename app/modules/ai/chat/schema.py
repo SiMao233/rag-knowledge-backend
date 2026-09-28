@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import Field, field_serializer
 
 from app.common.schema import ApiInModel, ApiOutModel
-from app.modules.ai.grounding import AiGroundingOut
+from app.modules.ai.rag.grounding import AiGroundingOut
 from app.modules.ai.steps import AiSourceOut, AiStepOut, StepKind
 
 

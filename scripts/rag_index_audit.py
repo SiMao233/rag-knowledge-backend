@@ -35,7 +35,7 @@ from sqlalchemy import text  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.database import AsyncSessionLocal  # noqa: E402
-from app.modules.ai.vector import get_qdrant_client  # noqa: E402
+from app.modules.ai.rag.vector import get_qdrant_client  # noqa: E402
 
 
 def norm(value: object) -> str:

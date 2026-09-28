@@ -169,7 +169,7 @@ class VectorRetriever:
         if not kbs:
             return []
         # 延迟导入：避免与 vector / knowledge 模块产生循环依赖
-        from app.modules.ai import vector
+        from app.modules.ai.rag import vector
 
         limit = self.fetch_k if self.fetch_k is not None else get_settings().rag_vector_fetch_k
         embeddings = await vector.build_embeddings(db, kbs[0].embedding_model_id)

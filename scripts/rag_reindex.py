@@ -55,7 +55,7 @@ async def stale_document_ids() -> list[tuple[str, str, int]]:
 async def missing_vector_document_ids() -> list[tuple[str, str, int]]:
     """缺向量文档：切块的 vector_id 不在 Qdrant 中（需先跑对账脚本确认）。"""
     from app.core.config import get_settings
-    from app.modules.ai.vector import get_qdrant_client
+    from app.modules.ai.rag.vector import get_qdrant_client
 
     settings = get_settings()
     client = get_qdrant_client()

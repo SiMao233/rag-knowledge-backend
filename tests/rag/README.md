@@ -19,7 +19,7 @@ RAG_EVAL_ANSWERS=1 .venv/bin/pytest tests/rag/ -q     # ③ 答案层评测（�
 
 | 路径 | 说明 | 是否提交 |
 | --- | --- | --- |
-| `tests/rag/golden/rag_golden.toml` | **Golden Dataset**（40 题 / 2 个知识库） | ✅ 提交 |
+| `tests/rag/golden/rag_golden.toml` | **Golden Dataset**（39 题 / 2 个知识库） | ✅ 提交 |
 | `tests/rag/test_golden_dataset.py` | 数据集结构校验（离线） | ✅ |
 | `tests/rag/test_metrics_unit.py` | 指标/报告/复核表的纯函数单测（离线） | ✅ |
 | `tests/rag/test_retrieval_eval.py` | 检索层评测 + 门禁（需环境） | ✅ |
@@ -28,8 +28,8 @@ RAG_EVAL_ANSWERS=1 .venv/bin/pytest tests/rag/ -q     # ③ 答案层评测（�
 | `evals/baselines/*.json` | **基线**（跨会话/跨机器对比用） | ✅ 提交 |
 | `evals/runs/*.json` | 每次运行的完整报告（含逐题命中明细） | ❌ gitignore |
 
-代码分工：`app/modules/ai/evaluation.py`（**纯函数**：数据集模型 / 指标 / 报告 / 对比 / 复核表）、
-`app/modules/ai/eval_runner.py`（**唯一含 I/O**：开会话、调检索链路、可选调用模型）、
+代码分工：`app/modules/ai/rag/evaluation.py`（**纯函数**：数据集模型 / 指标 / 报告 / 对比 / 复核表）、
+`app/modules/ai/rag/eval_runner.py`（**唯一含 I/O**：开会话、调检索链路、可选调用模型）、
 `scripts/rag_eval.py`（CLI）。**全程只读**：不写库、不改索引、不落会话/消息/用量。
 
 ---
@@ -59,8 +59,8 @@ notes = "出题依据（可追溯）"
 2. **`expected_source` 用文档名**，不要用 `document_id`（后者重索引后会变）；
 3. **无答案题不要填 evidence/source**：它们不参与 Recall/MRR，只判「是否拒答」。
 
-**分类与题量**（`simple_fact` 8 / `keyword` 5 / `proper_noun` 6 / `multi_turn` 5 / `anaphora` 5 /
-`cross_chunk` 5 / `no_answer` 6 = 40）：
+**分类与题量**（`simple_fact` 7 / `keyword` 5 / `proper_noun` 6 / `multi_turn` 5 / `anaphora` 5 /
+`cross_chunk` 5 / `no_answer` 6 = 39）：
 
 | 分类 | 含义 | 评估目标 |
 | --- | --- | --- |
@@ -127,13 +127,13 @@ notes = "出题依据（可追溯）"
 
 ```toml
 [thresholds]
-hit_at_5 = 0.80            # 实测 0.882，留约 10% 余量
+hit_at_5 = 0.80            # 实测 0.879，留约 10% 余量
 evidence_recall_at_5 = 0.78
 mrr = 0.72
 ```
 
 - 只要求**不低于门禁**，不要求指标必须提升（这是回归门禁，不是性能目标）；
-- `hit@1`（实测 0.735）**不加入硬门禁**，但保留在报告与对比表里观察；
+- `hit@1`（实测 0.727）**不加入硬门禁**，但保留在报告与对比表里观察；
 - ⚠️ **一旦 rerank / rewrite / embedding 模型 / 切分参数 / 数据集发生实质变化**，
   必须：重新实测（`--tag` 标注变化）→ 校准阈值 → 更新基线。否则门禁会误报（见下方实验数据）。
 
@@ -162,19 +162,29 @@ mrr                 0.805     0.873    +0.067  ▲
 
 ---
 
-## 六、真实基线（2026-09-21 首次测量）
+## 六、真实基线（2026-09-28 数据集更新后重新测量）
 
-默认配置：hybrid 开 / **rerank 关** / **rewrite 关**；面试八股文 68 切块 + 分块验证库 5 切块。
+默认配置：hybrid 开 / **rerank 关** / **rewrite 关**；面试八股文 68 切块 + 分块验证库 3 切块。
 
 | 指标 | 值 |
 | --- | --- |
-| `hit@1 / @3 / @5 / @10` | 0.735 / 0.853 / **0.882** / 0.912 |
-| `evidence_recall@1 / @3 / @5 / @10` | 0.691 / 0.824 / **0.868** / 0.897 |
-| `mrr` | **0.805** |
+| `hit@1 / @3 / @5 / @10` | 0.727 / 0.848 / **0.879** / 0.909 |
+| `evidence_recall@1 / @3 / @5 / @10` | 0.682 / 0.818 / **0.864** / 0.894 |
+| `mrr` | **0.799** |
 
-分类 `hit@5`：`simple_fact` 1.000(8) · `keyword` 1.000(5) · `multi_turn` 1.000(5) ·
+分类 `hit@5`：`simple_fact` 1.000(7) · `keyword` 1.000(5) · `multi_turn` 1.000(5) ·
 `cross_chunk` 1.000(5) · `proper_noun` 0.833(6) · **`anaphora` 0.400(5)** ← 唯一短板（改写关闭所致）。
 无答案题 6 题：**零命中率 1.000**、低相关率 0.000。
+
+> **数据集变更（2026-09-28）**：分块验证库的 2 个 docx 语料被删除（4 文档/5 切块 → 2 文档/3 切块），
+> 依赖它们的 `fact-08` / `kw-05` / `pn-06` / `mt-05` / `ana-05` 一并移除，同时基于现存 `说明.txt`
+> 补入 `kw-06` / `pn-07` / `mt-06` / `ana-06`（40 → **39 题**）。指标几乎持平（-0.003 ~ -0.006），
+> 说明**检索链路本身无退化** —— 当时的门禁告警完全由语料删除引起。
+> 新增的 `ana-06`（“那这个是多少？”）已验证：改写前 `hit@5=0`（零候选）→ 改写后 `rank=1` 命中。
+
+---
+
+## 六之二、历史基线（2026-09-21，40 题，**已不可复现**）
 
 答案层（40 题，`temperature=0`，约 2.9 分钟）：`answer_correctness` 0.838 ·
 `points_supported_rate` 1.000 · `citation_valid_rate` 0.975 · `cited_present_rate` 0.775 ·
@@ -182,38 +192,61 @@ mrr                 0.805     0.873    +0.067  ▲
 
 ---
 
-## 七、框架有效性验证（两次真实对比实验）
+## 七、框架有效性验证（三个开关实验，2026-09-28 在 39 题上重测）
 
-### 实验 1：Reranker 开启 vs 关闭（基线 = 关闭）
+四组配置跑同一套 39 题（都以关闭态基线为对照）：
 
-| 指标 | off | on | delta |
-| --- | --- | --- | --- |
-| `hit@1` | 0.735 | 0.853 | **+0.118 ▲** |
-| `evidence_recall@1` | 0.691 | 0.794 | +0.103 ▲ |
-| `mrr` | 0.805 | 0.873 | **+0.067 ▲** |
-| `hit@5` | 0.882 | 0.912 | +0.029 ▲ |
-| `hit@10` | 0.912 | 0.912 | 0.000 = |
+| 指标 | 都关（基线） | rerank on | rewrite on | **都用** |
+| --- | --- | --- | --- | --- |
+| `hit@1` | 0.727 | 0.848 | 0.788 | **0.909** |
+| `hit@5` | 0.879 | 0.909 | 0.939 | **0.970** |
+| `hit@10` | 0.909 | **0.909** | **0.970** | **0.970** |
+| `evidence_recall@5` | 0.864 | 0.879 | 0.924 | **0.939** |
+| `mrr` | 0.799 | 0.869 | 0.860 | **0.929** |
 
-分类上 `proper_noun` 0.833 → **1.000**（此前那道"证据排在 6~10 名"的题被精排救了回来）；
-`cross_chunk` 的 `evidence_recall@5` 0.900 → 0.800（略降，但 `mrr` 0.750 → 0.867 提升）。
-**结论**：Reranker 让**排序更准**（hit@1 / mrr 明显提升），但不改变召回上限（hit@10 不变）——
-与它的设计定位完全一致。
+分类 `hit@5` —— **两个开关补的短板完全不重叠**：
 
-### 实验 2：Query Rewrite 开启 vs 关闭（基线 = 关闭）
+| 分类 | 都关 | rerank on | rewrite on | 都用 |
+| --- | --- | --- | --- | --- |
+| `simple_fact` | 1.000 | 1.000 | 1.000 | 1.000 |
+| `keyword` | 1.000 | 1.000 | 1.000 | 1.000 |
+| `proper_noun` | 0.833 | **1.000** | 0.833 | **1.000** |
+| `multi_turn` | 1.000 | 1.000 | 1.000 | 1.000 |
+| `anaphora` | 0.400 | 0.400 | **0.800** | **0.800** |
+| `cross_chunk` | 1.000 | 1.000 | 1.000 | 1.000 |
 
-| 指标 | off | on | delta |
-| --- | --- | --- | --- |
-| `anaphora hit@5` | 0.400 | **0.800** | **+0.400 ▲** |
-| `anaphora mrr` | 0.300 | 0.700 | +0.400 ▲ |
-| `hit@5` | 0.882 | 0.941 | +0.059 ▲ |
-| `evidence_recall@5` | 0.868 | 0.926 | +0.059 ▲ |
-| `mrr` | 0.805 | 0.864 | +0.059 ▲ |
-| `source_recall@1` | 0.868 | 0.956 | +0.088 ▲ |
+**三条读法（比数字本身更重要）**：
 
-同时报告的"原始问题口径对照"显示：**原始问题 hit@5 0.882 vs 线上（改写后）0.941**
-—— 这组差异正是 Query Rewrite 的贡献量。**无任何指标回退。**
-（本次实验给足了超时：`RAG_QUERY_REWRITE_TIMEOUT=12.0`、`MAX_TOKENS=1024`；
-用默认 6s 会偶发降级，那属于**配置问题**而不是框架问题。）
+1. **`hit@10` 的差异揭示了两者的本质**：rerank 开启后 `hit@10` **纹丝不动**（0.909 → 0.909）——
+   它只重排候选池**内已有内容**，不扩大召回；rewrite 开启后 `hit@10` 升到 **0.970** ——
+   改写让**召回本身变多**。所以：「该召回的没召回」动 rewrite / 检索通道，
+   「召回了但排不对」才开 rerank。
+2. **收益可叠加且互不重叠**：rerank 只救 `proper_noun`（`pn-03` 属排序问题），
+   rewrite 只救 `anaphora`（`ana-02` / `ana-06` 属召回问题）；都用时两处短板同时补齐。
+3. **逐题明细可交叉验证**：`rerank on` 的 `hit@10` **零题变化**（只挪位置）；
+   `rewrite on` 仅 `ana-02`、`ana-06` 从 0 → 1（**新增命中**）。
+
+复现命令（`NO_PROXY` 见 `scripts/README.md` 的代理说明；`--baseline default` 即关闭态对照）：
+
+```bash
+RAG_RERANK_ENABLED=true .venv/bin/python scripts/rag_eval.py --tag exp1-rerank-on --baseline default
+RAG_QUERY_REWRITE_ENABLED=true RAG_QUERY_REWRITE_TIMEOUT=12.0 RAG_QUERY_REWRITE_MAX_TOKENS=1024 \
+  .venv/bin/python scripts/rag_eval.py --tag exp2-rewrite-on --baseline default
+RAG_RERANK_ENABLED=true RAG_QUERY_REWRITE_ENABLED=true RAG_QUERY_REWRITE_TIMEOUT=12.0 \
+  .venv/bin/python scripts/rag_eval.py --tag exp3-both-on --baseline default
+```
+
+> ⚠️ **别用 `hit@1` 的绝对增幅给两个开关排名**（rerank +0.121 > rewrite +0.061）——
+> 它们治的是不同的病，且各类题数与基数不同（`anaphora` 的 `hit@10` 起点本就低）。
+> 判断「该开哪个」应看**诊断输出里的失败类型**（`scripts/rag_diagnose.py`），而不是比大小。
+>
+> ⚠️ rerank 会真实调用精排服务（约 190ms/次 × 33 题），rewrite 会真实调用模型网关（10 题有历史）；
+> `RAG_QUERY_REWRITE_TIMEOUT` 必须 ≥10s，默认 6s 会偶发降级（属**配置问题**，不是框架问题）。
+
+### 历史实验（2026-09-21，40 题，绝对数值已不可复现）
+
+旧数据集上的两次实验结论与本次**一致**：rerank → `hit@1` 0.735 → 0.853 且 `hit@10` 不变；
+rewrite → `anaphora hit@5` 0.400 → 0.800。说明结论稳定，仅数值随数据集版本变化。
 
 ---
 

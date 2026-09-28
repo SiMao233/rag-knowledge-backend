@@ -9,9 +9,9 @@ from uuid import UUID, uuid4
 
 import pytest
 
-import app.modules.ai.vector as vector_module
+import app.modules.ai.rag.vector as vector_module
 from app.core.config import get_settings
-from app.modules.ai.retrievers import (
+from app.modules.ai.rag.retrievers import (
     HYBRID,
     KEYWORD,
     VECTOR,

@@ -12,8 +12,7 @@ AI 能力以 `app/modules/ai/` 模块内聚在本服务中，**不依赖外部 A
 | 数据表 | 18 张（16 个 Alembic 迁移版本） |
 | 测试 | 304 个用例（其中 10 个为需真实 MySQL + Qdrant + embedding 的 RAG 评测，环境不可达时 skip） |
 
-> 延伸阅读：RAG 设计决策与踩坑见 [`MDDoc/技术要点/RAG检索增强技术要点.md`](MDDoc/技术要点/RAG检索增强技术要点.md)；
-> 接口级文档见 `MDDoc/`；RAG 评测见 [`tests/rag/README.md`](tests/rag/README.md)；运维脚本见 [`scripts/README.md`](scripts/README.md)。
+> RAG 评测见 [`tests/rag/README.md`](tests/rag/README.md)；运维脚本见 [`scripts/README.md`](scripts/README.md)。
 
 ## 技术栈
 
@@ -360,5 +359,4 @@ RAG_EVAL_ANSWERS=1 uv run pytest tests/rag/ -q         # 答案层评测（真�
 | 日志 | `LOG_LEVEL` | 应用日志级别（容器日志由 promtail 采集入 Loki） |
 
 > ⚠️ 改配置后必须**重启进程**（`get_settings()` 使用 `lru_cache`）。
-> 每个 RAG 开关的取舍依据与实测数据见 [`MDDoc/技术要点/RAG检索增强技术要点.md`](MDDoc/技术要点/RAG检索增强技术要点.md)。
 

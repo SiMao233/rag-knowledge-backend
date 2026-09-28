@@ -12,8 +12,9 @@ from uuid import uuid4
 import pytest
 
 from app.core.config import get_settings
-from app.modules.ai import retrievers as retrievers_module
-from app.modules.ai.rerankers import (
+from app.modules.ai.rag import retrieval as retrieval_module
+from app.modules.ai.rag import retrievers as retrievers_module
+from app.modules.ai.rag.rerankers import (
     MODEL,
     NOOP,
     NoopReranker,
@@ -464,7 +465,6 @@ async def test_retrieve_hits_reranks_then_enriches_only_final(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """编排：召回 -> 精排 -> 富化（富化只处理最终条数，IN 查询行数更少）。"""
-    from app.modules.ai import retrieval as retrieval_module
     from app.modules.knowledge import repository as knowledge_repo
 
     kb_id = uuid4()

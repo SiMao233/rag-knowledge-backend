@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.modules.ai.evaluation import (
+from app.modules.ai.rag.evaluation import (
     REVIEW_VERDICT_COLUMN,
     Category,
     DatasetError,

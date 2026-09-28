@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.modules.ai.chat.messages import build_messages, chunk_text
-from app.modules.ai.evaluation import (
+from app.modules.ai.rag.evaluation import (
     DEFAULT_KS,
     Category,
     EvalReport,
@@ -47,7 +47,7 @@ from app.modules.ai.evaluation import (
     points_supported_by_context,
     retrieval_scores,
 )
-from app.modules.ai.grounding import (
+from app.modules.ai.rag.grounding import (
     EvidenceReason,
     abstain_message,
     assess_evidence,
@@ -55,7 +55,7 @@ from app.modules.ai.grounding import (
     needs_no_evidence_note,
     should_abstain,
 )
-from app.modules.ai.query import apply_query_rewrite, build_rewrite_llm
+from app.modules.ai.rag.query import apply_query_rewrite, build_rewrite_llm
 
 # 评测时临时使用的 top_k（一次算出 Recall@1/3/5/10）
 EVAL_TOP_K = 10
@@ -184,7 +184,7 @@ async def retrieve_for_question(
     db: AsyncSession, *, knowledge_base_id: str, query: str, top_k: int = EVAL_TOP_K
 ) -> list[dict]:
     """按线上同配置检索（只放大 top_k），返回排序后的命中列表。"""
-    from app.modules.ai.retrieval import retrieve_hits
+    from app.modules.ai.rag.retrieval import retrieve_hits
 
     with override_settings(rag_top_k=top_k):
         return await retrieve_hits(db, {"knowledge_ids": [knowledge_base_id]}, query)
@@ -362,7 +362,7 @@ async def run_answers_eval(
         if abstained:
             answer = abstain_message()
         else:
-            from app.modules.ai.retrieval import format_context
+            from app.modules.ai.rag.retrieval import format_context
 
             messages = build_messages(
                 "",
@@ -440,7 +440,7 @@ async def run_answers_eval(
 
 def _sources_of(hits: Sequence[Mapping[str, Any]]) -> list[dict]:
     """把命中片段映射成 `AiSourceOut` 形状（引用审计需要 `index` 与来源列表对应）。"""
-    from app.modules.ai.retrieval import build_sources
+    from app.modules.ai.rag.retrieval import build_sources
 
     return build_sources(list(hits))
 

@@ -25,7 +25,7 @@ from app.modules.ai.chat.messages import (
 )
 from app.modules.ai.chat.runtime import KNOWLEDGE_TOOL, ChatStreamContext, LlmRuntime
 from app.modules.ai.chat.service import AiChatService
-from app.modules.ai.grounding import (
+from app.modules.ai.rag.grounding import (
     KNOWLEDGE_RETRIEVAL_TOOL,
     NO_EVIDENCE_TOOL_TEXT,
     EvidenceReason,
@@ -529,7 +529,7 @@ def _knowledge_tool(monkeypatch: pytest.MonkeyPatch, hits: list[dict], cited: di
         return hits
 
     # 工具内部是函数级 import，patch 源模块属性即可生效
-    monkeypatch.setattr("app.modules.ai.retrieval.retrieve_hits", fake_retrieve)
+    monkeypatch.setattr("app.modules.ai.rag.retrieval.retrieve_hits", fake_retrieve)
     return tools_module.build_tools(_config(tools=["knowledge_retrieval"]), cited)[0]
 
 

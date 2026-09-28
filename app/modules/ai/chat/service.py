@@ -19,7 +19,7 @@
 - `chat/stream.py`：流式执行与旁路落库（`persist_usage` 亦被本模块同步路径复用）。
 
 设计约束（未来可拆独立 ai-service 的边界）：
-- 所有 LLM 调用收敛在本模块，RAG 检索收敛在 retrieval.py，向量库封装在 vector.py；
+- 所有 LLM 调用收敛在本模块，RAG 检索收敛在 rag/retrieval.py，向量库封装在 rag/vector.py；
 - 会话与消息的存取统一委托 `ConversationService`（conversation 子包）；
 - 流式生成器**不得使用请求级数据库会话**（HTTP 响应开始后请求会话已归还连接），
   故流式路径全部收在 `chat/stream.py`，本文件只做「响应开始前」的事。
@@ -57,7 +57,7 @@ from app.modules.ai.chat.runtime import (
 from app.modules.ai.chat.schema import AiChatOut
 from app.modules.ai.chat.stream import persist_usage
 from app.modules.ai.conversation.service import ConversationService
-from app.modules.ai.grounding import (
+from app.modules.ai.rag.grounding import (
     EvidenceAssessment,
     abstain_message,
     assess_evidence,
@@ -67,9 +67,9 @@ from app.modules.ai.grounding import (
     needs_no_evidence_note,
     should_abstain,
 )
-from app.modules.ai.query import apply_query_rewrite, build_rewrite_llm
+from app.modules.ai.rag.query import apply_query_rewrite, build_rewrite_llm
+from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.reasoning import ReasoningChatOpenAI
-from app.modules.ai.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
 from app.modules.ai.tools import build_tools
 

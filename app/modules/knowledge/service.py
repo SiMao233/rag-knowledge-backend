@@ -116,7 +116,7 @@ class KnowledgeService:
         if not kb:
             raise NotFoundError("知识库不存在")
         # 清理 Qdrant 向量（按 knowledge_base_id payload 过滤）
-        from app.modules.ai import vector
+        from app.modules.ai.rag import vector
 
         await vector.delete_by_filter(knowledge_base_id=kb.id.hex)
         await self.repo.delete(kb)
@@ -159,7 +159,7 @@ class KnowledgeService:
         doc = await self.doc_repo.get_by_id(document_id)
         if not doc:
             raise NotFoundError("文档不存在")
-        from app.modules.ai import vector
+        from app.modules.ai.rag import vector
 
         await vector.delete_by_filter(document_id=doc.id.hex)
         await self.doc_repo.delete(doc)
@@ -363,7 +363,7 @@ async def process_document_task(document_id: str) -> dict:
        chunk/point ID 确定性生成，重复执行天然幂等。
     """
     from app.core.database import AsyncSessionLocal
-    from app.modules.ai import vector
+    from app.modules.ai.rag import vector
     from app.modules.knowledge.parser import parse_document, split_blocks
 
     async with AsyncSessionLocal() as db:

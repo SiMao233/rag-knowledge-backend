@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 import pytest
 
 import app.core.database as database_module
-import app.modules.ai.vector as vector_module
+import app.modules.ai.rag.vector as vector_module
 import app.modules.knowledge.parser as parser_module
 from app.core.exceptions import BizError
 from app.modules.knowledge import service as knowledge_service

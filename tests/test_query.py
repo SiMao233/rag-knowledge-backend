@@ -20,7 +20,7 @@ from app.modules.ai.chat import service as service_module
 from app.modules.ai.chat import stream as stream_module
 from app.modules.ai.chat.runtime import ChatStreamContext, LlmRuntime
 from app.modules.ai.chat.service import AiChatService
-from app.modules.ai.query import (
+from app.modules.ai.rag.query import (
     LLM,
     NOOP,
     LlmQueryRewriter,

@@ -20,8 +20,14 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, engine
-from app.modules.ai.eval_runner import run_answers_eval, run_retrieval_eval
-from app.modules.ai.evaluation import DEFAULT_DATASET_PATH, EvalReport, GoldenFile, load_golden_file, render_summary
+from app.modules.ai.rag.eval_runner import run_answers_eval, run_retrieval_eval
+from app.modules.ai.rag.evaluation import (
+    DEFAULT_DATASET_PATH,
+    EvalReport,
+    GoldenFile,
+    load_golden_file,
+    render_summary,
+)
 
 # 会话级缓存（夹具是 function scope，因为 pytest-asyncio 的 loop scope 是 function）
 _PROBE: dict[str, str | None] = {}
@@ -62,7 +68,7 @@ async def _env_problem(golden: GoldenFile) -> str | None:
         return "目标知识库在 MySQL 里没有任何切块（可能未索引/已被删除）"
 
     try:
-        from app.modules.ai.vector import get_qdrant_client
+        from app.modules.ai.rag.vector import get_qdrant_client
 
         await get_qdrant_client().get_collections()
     except Exception as exc:  # noqa: BLE001 - 同上
@@ -84,7 +90,7 @@ async def _dispose_pool() -> None:
 def _reset_qdrant_singleton() -> Iterator[None]:
     """每个用例结束后丢弃 Qdrant 客户端单例（与 `_dispose_pool` 同一类问题的另一半）。
 
-    `app/modules/ai/vector.py::get_qdrant_client()` 带 `@lru_cache`，是**进程级单例**，
+    `app/modules/ai/rag/vector.py::get_qdrant_client()` 带 `@lru_cache`，是**进程级单例**，
     而 pytest-asyncio 的 loop scope 是 function（每个用例一个新事件循环）→ 后面的用例会复用
     绑定在已关闭 loop 上的 httpx 连接池，报 `RuntimeError: Event loop is closed` /
     `ResponseHandlingException`（`pytest -q` 与 `pytest tests/rag/ -q` 稳定复现 2 个 setup error，
@@ -93,7 +99,7 @@ def _reset_qdrant_singleton() -> Iterator[None]:
     """
     yield
     # 延迟导入：保证离线机器上（未装 qdrant 相关依赖链）仍能收集本文件
-    from app.modules.ai.vector import get_qdrant_client
+    from app.modules.ai.rag.vector import get_qdrant_client
 
     get_qdrant_client.cache_clear()
 

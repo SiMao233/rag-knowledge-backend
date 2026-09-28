@@ -29,13 +29,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from app.modules.ai.grounding import audit_answer, is_refusal
+from app.modules.ai.rag.grounding import audit_answer, is_refusal
 
 # 默认 Recall@K 的 K 列表（评测时可一次性算出多个 K，避免重复检索）
 DEFAULT_KS = (1, 3, 5, 10)
 
 # 默认数据集路径（仓库根 / tests/rag/golden/rag_golden.toml）
-DEFAULT_DATASET_PATH = Path(__file__).resolve().parents[3] / "tests" / "rag" / "golden" / "rag_golden.toml"
+# ⚠️ parents[4]：本模块位于 app/modules/ai/rag/，向上 4 层才是仓库根
+DEFAULT_DATASET_PATH = (
+    Path(__file__).resolve().parents[4] / "tests" / "rag" / "golden" / "rag_golden.toml"
+)
 
 # 检索指标里「越低越好」的例外项（其余指标一律越高越好）
 LOWER_IS_BETTER = frozenset({"uncited_claims_total", "false_abstain_rate"})

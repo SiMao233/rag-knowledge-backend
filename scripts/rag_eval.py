@@ -41,8 +41,8 @@ os.chdir(PROJECT_ROOT)  # .env 为相对路径，统一在项目根目录运行
 from loguru import logger  # noqa: E402
 
 from app.core.database import AsyncSessionLocal, engine  # noqa: E402
-from app.modules.ai.eval_runner import run_answers_eval, run_retrieval_eval  # noqa: E402
-from app.modules.ai.evaluation import (  # noqa: E402
+from app.modules.ai.rag.eval_runner import run_answers_eval, run_retrieval_eval  # noqa: E402
+from app.modules.ai.rag.evaluation import (  # noqa: E402
     DEFAULT_DATASET_PATH,
     EvalReport,
     load_golden_file,
@@ -215,13 +215,13 @@ def _write_report(args: argparse.Namespace, report: EvalReport) -> Path:
 
 
 def compare_and_render(baseline: EvalReport, current: EvalReport, *, question_metric: str) -> str:
-    from app.modules.ai.evaluation import compare_reports
+    from app.modules.ai.rag.evaluation import compare_reports
 
     return render_diff(compare_reports(baseline, current, question_metric=question_metric))
 
 
 def _has_regression(baseline: EvalReport, current: EvalReport) -> bool:
-    from app.modules.ai.evaluation import compare_reports
+    from app.modules.ai.rag.evaluation import compare_reports
 
     return compare_reports(baseline, current).has_regression
 

@@ -13,7 +13,7 @@ from collections import Counter
 
 import pytest
 
-from app.modules.ai.evaluation import (
+from app.modules.ai.rag.evaluation import (
     DEFAULT_DATASET_PATH,
     Category,
     ExpectedBehavior,

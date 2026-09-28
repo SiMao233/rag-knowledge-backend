@@ -54,8 +54,8 @@ async def retrieve_hits(db: AsyncSession, config: dict, query: str) -> list[dict
         return []
 
     # 延迟导入：避免与 knowledge / retrievers 模块产生循环依赖
-    from app.modules.ai.rerankers import apply_rerank
-    from app.modules.ai.retrievers import build_retriever
+    from app.modules.ai.rag.rerankers import apply_rerank
+    from app.modules.ai.rag.retrievers import build_retriever
     from app.modules.knowledge.repository import DocumentRepository, KnowledgeBaseRepository
 
     # 批量加载后按配置顺序还原（等价于逐条 get_by_id，但只有 1 次查询）

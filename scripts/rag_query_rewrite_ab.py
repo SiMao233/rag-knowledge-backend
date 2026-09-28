@@ -37,8 +37,8 @@ from sqlalchemy import text  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.database import AsyncSessionLocal  # noqa: E402
-from app.modules.ai.query import RewriteSource, apply_query_rewrite, build_rewrite_llm  # noqa: E402
-from app.modules.ai.retrieval import retrieve_hits  # noqa: E402
+from app.modules.ai.rag.query import RewriteSource, apply_query_rewrite, build_rewrite_llm  # noqa: E402
+from app.modules.ai.rag.retrieval import retrieve_hits  # noqa: E402
 
 # 内置场景：历史（user/assistant 成对）+ 指代式追问 + 期望命中的文档名片段
 SCENARIOS = [

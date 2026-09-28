@@ -61,7 +61,7 @@ from app.modules.ai.chat.schema import (
     AiStreamUsageOut,
 )
 from app.modules.ai.conversation.service import ConversationService
-from app.modules.ai.grounding import (
+from app.modules.ai.rag.grounding import (
     EvidenceAssessment,
     abstain_message,
     assess_evidence,
@@ -71,8 +71,8 @@ from app.modules.ai.grounding import (
     needs_no_evidence_note,
     should_abstain,
 )
-from app.modules.ai.query import apply_query_rewrite
-from app.modules.ai.retrieval import build_sources, format_context, retrieve_hits
+from app.modules.ai.rag.query import apply_query_rewrite
+from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
 from app.modules.ai.tools import build_tools
 
