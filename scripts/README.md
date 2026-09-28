@@ -1,7 +1,8 @@
 # scripts/ —— RAG 运维与评测脚本
 
-共四个脚本：前两个用于排查与修复 RAG 索引（MySQL ↔ Qdrant）一致性，后两个用于 Query Rewrite
-真实 A/B 与 RAG 评测对比。除 `rag_reindex.py` 需显式加 `--yes` 才写数据外，其余均**只读**。
+共五个脚本：前两个用于排查与修复 RAG 索引（MySQL ↔ Qdrant）一致性，第三个用于 Query Rewrite
+真实 A/B，第四个用于 RAG 评测对比，第五个用于检索失败归因（读第四者产出的报告）。
+除 `rag_reindex.py` 需显式加 `--yes` 才写数据外，其余均**只读**。
 
 ⚠️ **必须在项目根目录执行**：`.env` 与 `storage/` 都是相对路径（脚本内部已 `chdir` 到项目根，
 但请仍从根目录调用，避免 `.env` 被漏读）。
@@ -124,6 +125,77 @@
 退出码：`0` 正常；`1` 阈值未达标或存在回退；`2` 环境/参数错误（打印可读原因与排查命令）。
 ⚠️ **全程只读**：不写数据库、不改索引；答案层也不落会话/消息/用量记录。
 ⚠️ 单次报告约 120KB（含逐题 top-10 命中明细），因此 `evals/runs/` 不入库。
+
+## 5. `rag_diagnose.py` —— 检索失败归因（只读报告，**离线可跑**）
+
+`rag_eval.py` 回答「好还是坏」，本脚本回答「**为什么坏**、该拧哪个旋钮」：
+
+| | `rag_eval.py` | `rag_diagnose.py` |
+| --- | --- | --- |
+| 问题 | 这次改动变好还是变差？ | 为什么没命中，该动哪一层？ |
+| 输入 | 真实环境（MySQL + Qdrant + embedding） | 已有的 `evals/runs/*.json` |
+| 耗时 | 约 20s（答案层 3 分钟） | 秒级 |
+| 依赖 | 全套外部服务 | **零外部依赖**（可离线复算历史报告） |
+
+```bash
+.venv/bin/python scripts/rag_diagnose.py                    # 诊断最新一次评测
+.venv/bin/python scripts/rag_diagnose.py --list             # 列出可用报告
+.venv/bin/python scripts/rag_diagnose.py --report evals/baselines/default.json
+.venv/bin/python scripts/rag_diagnose.py --category anaphora --category keyword
+.venv/bin/python scripts/rag_diagnose.py --detail 0         # 只看汇总
+```
+
+### 判定口径（四分类 + 子归因）
+
+用「首个命中证据的排名」（与报告里的 `hit@K` 同口径）与**线上 `rag_top_k`** 比较：
+
+| 大类 | 条件 | 含义 |
+| --- | --- | --- |
+| `ok` | `rank <= top_k` | 正常命中 |
+| `ranked_low` | `rank > top_k` | **召回但排后**（排序问题） |
+| `not_in_candidates` | 无命中，候选池非空 | 池里有别的片段，但目标证据不在 |
+| `no_candidates` | 无命中，候选池为空 | **完全未召回** |
+
+子归因进一步指出**该拧哪个旋钮**：
+
+| 子归因 | 触发条件 | 对策 |
+| --- | --- | --- |
+| `rerankable` | 证据在候选池内但排后 | 开 **Reranker**（零代码改动，收益最直接） |
+| `beyond_pool` | 排位超出候选池 | 先放大 `RAG_CANDIDATE_K`（Reranker 救不回池外的） |
+| `threshold_filtered` | 池子没填满 + 低相关判定 | 查 `RAG_SCORE_THRESHOLD`（**加 BM25 无效**） |
+| `pool_too_small` | 池子没填满 | 放大 `RAG_VECTOR_FETCH_K` / `RAG_KEYWORD_TOP_K` |
+| `pool_exhausted` | 池子已满仍无目标 | **真的召回不足** —— 唯一值得考虑加检索通道的场景 |
+| `empty` | 零候选 | 排查链路：知识库启用 / 文档 parsed / Qdrant / embedding |
+
+### 配置层前置提示（务必先看）
+
+在逐类归因之前，脚本会做**配置 × 观测**的交叉检查，避免把「开关没开」误诊成「召回能力不足」：
+
+- `rewrite_off_with_anaphora`：有纯指代题失败但 Query Rewrite 关着（实测开启后 anaphora hit@5 0.40 → 0.80）；
+- `rerank_off_with_ranked_low`：有「召回但排后」的题但 Reranker 关着（实测开启后 hit@1 0.735 → 0.853）；
+- `target_doc_not_recalled`：期望文档**完全没进候选池** → 先跑 `rag_index_audit.py` 查索引；
+- `threshold_on_with_unfilled_pool`：候选池没填满且阈值开着 → 先看实际分数分布。
+
+> 实测教训：曾把「纯指代题失败」一律判成 `threshold_filtered` 并建议调阈值，
+> 但真因是 Query Rewrite 关闭 —— 只看逐题归因会得出方向错误的结论，所以这层提示是必需的。
+
+### 归因口径的两个前提
+
+1. **用的是「那次评测时」的配置**（报告 `meta.config`），不是当前 `.env` —— 否则用今天的配置诊断
+   昨天的报告会得出相反结论。可用 `--top-k` / `--candidate-k` 覆盖；
+2. **评测时 `rag_top_k` 被临时放大到 10** 以便一次算出 Recall@1/3/5/10，所以报告里是「top-10 完整
+   排序」，而线上只取 4 条。脚本正是拿这份完整排序推断「线上那 4 条会不会漏」。
+
+### 期望文档比对（需数据集）
+
+传 `--dataset`（默认自动加载 Golden Dataset）才能取到 `expected_source`，从而判断
+「期望文档是否进过候选池」—— 这一条曾直接定位出「语料被删导致指标下滑 0.118」
+（4 道题的期望文档不存在了，任何检索参数调整都不可能修复）。
+不传数据集时该项自动跳过（**不会**误报「文档没进池」）。
+
+判据只用文档名比对，**不追各检索路**（那需要报告额外记录 `retrievers`，收益不足以支撑一个字段）。
+
+退出码：`0` 正常；`2` 参数/文件/格式错误。
 
 ## 已知无害噪音
 
