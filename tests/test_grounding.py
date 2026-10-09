@@ -26,7 +26,6 @@ from app.modules.ai.chat.messages import (
 from app.modules.ai.chat.runtime import KNOWLEDGE_TOOL, ChatStreamContext, LlmRuntime
 from app.modules.ai.chat.service import AiChatService
 from app.modules.ai.rag.grounding import (
-    KNOWLEDGE_RETRIEVAL_TOOL,
     NO_EVIDENCE_TOOL_TEXT,
     EvidenceReason,
     abstain_message,
@@ -39,6 +38,7 @@ from app.modules.ai.rag.grounding import (
     needs_no_evidence_note,
     should_abstain,
 )
+from app.modules.ai.tooling.registry import KNOWLEDGE_RETRIEVAL_TOOL
 
 # ---- 夹具与构造助手 ----
 
@@ -194,6 +194,23 @@ def test_has_non_kb_tools() -> None:
     assert has_non_kb_tools({"tools": []}) is False
     assert has_non_kb_tools({}) is False
     assert has_non_kb_tools(None) is False
+
+
+def test_has_non_kb_tools_ignores_unregistered_tool_names() -> None:
+    """未注册的工具名不视为「知识库以外的工具」（2026-10-09 语义变更，回归固化）。
+
+    旧实现 `set(tools) - {knowledge_retrieval}` 会把拼错 / 已下线的工具名也算作
+    非 KB 工具（→ True，grounding 不适用）；新实现按注册表 capability 判断，
+    未知名 → None → 忽略（→ False）。
+
+    组合影响：配置里带未知工具名的历史 Agent，grounding 会从「不适用」变为「适用」。
+    写侧校验（`AgentService._validate_tool_names`）已保证新配置不会出现未知名，
+    读侧对历史配置保持宽松，因此该变更只影响存量数据。
+    """
+
+    assert has_non_kb_tools({"tools": ["unknown_tool"]}) is False
+    assert has_non_kb_tools({"tools": ["knowledge_retrieval", "unknown_tool"]}) is False
+    assert has_non_kb_tools({"tools": ["web_search", "unknown_tool"]}) is True
 
 
 def test_should_abstain_on_empty_evidence() -> None:

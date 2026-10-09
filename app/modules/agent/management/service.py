@@ -6,10 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.enums import AgentStatus, AgentVersionStatus
 from app.common.pagination import PageParams, PageResult
-from app.core.exceptions import BizError, NotFoundError
+from app.core.exceptions import BizError, NotFoundError, ValidateError
 from app.modules.agent.management.model import Agent, AgentVersion
 from app.modules.agent.management.repository import AgentRepository, AgentVersionRepository
 from app.modules.agent.management.schema import (
+    AgentConfig,
     AgentCreate,
     AgentOut,
     AgentPublish,
@@ -32,6 +33,28 @@ _STATUS_TRANSITIONS: dict[str, set[str]] = {
 
 # 可批量更新的简单字段（config/status 单独处理）
 _SIMPLE_FIELDS = ("name", "description", "icon_id", "model_id", "organization_id")
+
+
+def _validate_tool_names(config: AgentConfig | None) -> None:
+    """写侧校验：配置里的工具名必须都已注册。
+
+    - 拒绝未知工具名：否则运行时会被静默忽略（工具不生效且无任何提示），排查成本高；
+    - **只在写路径调用**：历史配置可能含已下线 / 拼错的工具名，读侧必须保持可读；
+    - 运行时行为不变：`build_tools` 对未知工具名仍静默跳过（作为兵底）；
+    - 延迟导入 `ai.tooling.registry`：避免 agent ↔ ai 的顶层循环依赖
+      （与本文件其它 ai 调用保持同一模式）。
+    """
+    if config is None:
+        return
+    tool_names = [name for name in (config.tools or []) if name]
+    if not tool_names:
+        return
+
+    from app.modules.ai.tooling.registry import TOOL_REGISTRY
+
+    unknown = sorted({name for name in tool_names if name not in TOOL_REGISTRY})
+    if unknown:
+        raise ValidateError(f"存在未注册的工具名：{', '.join(unknown)}")
 
 
 class AgentService:
@@ -69,6 +92,8 @@ class AgentService:
     async def create(self, req: AgentCreate, creator_id: UUID | None) -> AgentOut:
         if await self.repo.get_by_code(req.code):
             raise BizError("Agent 编码已存在")
+        # 写侧校验工具名（读侧不校验，保证历史配置可读）
+        _validate_tool_names(req.config)
         agent = Agent(
             name=req.name,
             code=req.code,
@@ -94,17 +119,32 @@ class AgentService:
         if agent.status == AgentStatus.STOPPED.value:
             raise BizError("Agent 已停止，不可修改")
         old_status = agent.status
+
+        # model_id 是运行时行为的核心绑定字段：即便没有配置修改，也必须按版本流修正状态。
+        # draft 可直接编辑；其它状态一旦变更 model_id，就必须进入 pending，避免绕过发布。
+        model_id_changed = (
+            "model_id" in req.model_fields_set and req.model_id != agent.model_id
+        )
+
         # 简单字段批量赋值（config/status 单独处理）
         for field in _SIMPLE_FIELDS:
             value = getattr(req, field)
             if value is not None:
                 setattr(agent, field, value)
+
         if req.config is not None:
+            # 写侧校验工具名（读侧不校验，保证历史配置可读）
+            _validate_tool_names(req.config)
             # mode="json"：把 knowledge_ids 等 UUID 对象转成字符串，否则 JSON 列序列化报错
             agent.config = req.config.model_dump(mode="json")
             # 修改配置后进入待发布（draft 尚未发布过，保持 draft）
             if agent.status != AgentStatus.DRAFT.value:
                 agent.status = AgentStatus.PENDING.value
+
+        # model_id 改动也必须遵循版本发布流程：running/paused/... -> pending
+        if model_id_changed and agent.status not in (AgentStatus.DRAFT.value, AgentStatus.PENDING.value):
+            agent.status = AgentStatus.PENDING.value
+
         if req.status is not None:
             # 状态转换白名单校验（如：运行中不能直接停止，需先暂停）
             allowed = _STATUS_TRANSITIONS.get(agent.status, set())

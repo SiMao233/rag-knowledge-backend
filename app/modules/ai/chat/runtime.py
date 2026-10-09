@@ -18,6 +18,8 @@ from uuid import UUID
 
 from langchain_openai import ChatOpenAI
 
+from app.common.enums import CapabilityCode
+
 # ---- 共享常量（stream 与 service 两条路径口径一致）----
 
 # 流式结束原因
@@ -105,13 +107,21 @@ class StepCollector:
     # step_id -> (起始时刻, 该步被触发时已产出的推理字符数)
     _started: dict[str, tuple[float, int]] = field(default_factory=dict)
 
-    def start(self, step_id: str, name: str, kind: str, reasoning_offset: int = 0) -> dict:
+    def start(
+        self,
+        step_id: str,
+        name: str,
+        kind: str,
+        reasoning_offset: int = 0,
+        capability: CapabilityCode | None = None,
+    ) -> dict:
         """登记一次调用的开始，返回可直接推给前端的 running 载荷。"""
         self._started[step_id] = (time.perf_counter(), reasoning_offset)
         return {
             "step_id": step_id,
             "kind": kind,
             "name": name,
+            "capability": capability,
             "status": "running",
             "output": None,
             "cost_ms": None,
@@ -124,6 +134,7 @@ class StepCollector:
         kind: str,
         output: str | None = None,
         sources: list[dict] | None = None,
+        capability: CapabilityCode | None = None,
     ) -> dict:
         """登记完成：返回 done 事件载荷，并把带锚点的记录追加进 `self.steps` 供落库。
 
@@ -139,6 +150,7 @@ class StepCollector:
                 "step_id": step_id,
                 "kind": kind,
                 "name": name,
+                "capability": capability,
                 "status": "done",
                 "output": output,
                 "cost_ms": cost_ms,
@@ -150,6 +162,7 @@ class StepCollector:
             "step_id": step_id,
             "kind": kind,
             "name": name,
+            "capability": capability,
             "status": "done",
             "output": output,
             "cost_ms": cost_ms,

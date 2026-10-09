@@ -30,6 +30,7 @@ from langchain_core.messages import (
 )
 
 from app.modules.ai.steps import StepKind
+from app.modules.ai.tooling.registry import tool_capability
 
 # 注入「参考资料」的提示词模板（纯 RAG 模式单独挂 SystemMessage；工具模式拼进 system_prompt）
 # 幻觉约束：只允许基于资料回答，资料不足/无关时明确拒答，禁止猜测与编造。
@@ -200,6 +201,8 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
     与流式路径「offset = 该步被触发时已产出的推理字符数」口径一致。
     来源从 `ToolMessage.artifact` 取（knowledge_retrieval 用 content_and_artifact），
     非检索类工具（如 web_search）是纯文本返回，artifact 为 None。
+    `capability` 由工具注册表反查（`tool_capability`），与流式路径 `StepCollector` 同源，
+    保证两条路径的 steps 字段完全一致；未注册的工具名返回 None。
     """
     steps: list[dict] = []
     reasoning_len = 0
@@ -214,6 +217,7 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
                 "step_id": msg.tool_call_id or msg.name or "tool",
                 "kind": StepKind.TOOL.value,
                 "name": msg.name or "tool",
+                "capability": tool_capability(msg.name),
                 "status": "done",
                 "output": chunk_text(msg)[:TOOL_OUTPUT_LIMIT],
                 "cost_ms": None,

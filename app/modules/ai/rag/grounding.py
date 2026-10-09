@@ -37,13 +37,15 @@ from enum import StrEnum
 from loguru import logger
 from pydantic import Field
 
+from app.common.enums import CapabilityCode
 from app.common.schema import ApiOutModel
 from app.core.config import get_settings
+from app.modules.ai.tooling.registry import tool_capability
 
-# 知识库检索工具名（必须与 `chat/runtime.KNOWLEDGE_TOOL` 一致）。
-# 这里刻意不 import chat 子包：grounding 位于 ai 根目录、被 chat 层依赖，
-# 反向依赖会在 chat 层未来引入 grounding 时形成模块环；tests 中有断言守卫两者一致。
-KNOWLEDGE_RETRIEVAL_TOOL = "knowledge_retrieval"
+# 知识库检索工具名必须与 `chat/runtime.KNOWLEDGE_TOOL` 一致：该常量的唯一来源是
+# `ai/tooling/registry.py`（本模块不再定义/重导出，避免两处定义漂移）。
+# 这里刻意不 import chat 子包——grounding 被 chat 层依赖，反向依赖会形成模块环；
+# tests 中有断言守卫 registry 常量与 chat runtime 常量一致。
 
 # 引用角标：[n]，n 为 1~3 位数字（资料条数不会更多；限位数可避免把 [2024] 之类当引用）
 CITATION_RE = re.compile(r"\[(\d{1,3})\]")
@@ -141,9 +143,21 @@ def assess_evidence(hits: list[dict] | None) -> EvidenceAssessment:
 
 
 def has_non_kb_tools(config: dict | None) -> bool:
-    """Agent 是否配置了知识库以外的工具（如 web_search）。"""
-    enabled = set((config or {}).get("tools") or [])
-    return bool(enabled - {KNOWLEDGE_RETRIEVAL_TOOL})
+    """Agent 是否配置了知识库以外的工具（如 web_search）。
+
+    这里按已注册工具的 capability 判断；未知工具名不视为“有非 KB 能力”，
+    以免拼写错误或临时停用的 tool 名字干扰 grounding 判定。
+    """
+    enabled = (config or {}).get("tools") or []
+    seen: set[str] = set()
+    for name in enabled:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        capability = tool_capability(name)
+        if capability is not None and capability != CapabilityCode.KNOWLEDGE_RETRIEVAL:
+            return True
+    return False
 
 
 def should_abstain(hits: list[dict] | None, config: dict | None) -> bool:

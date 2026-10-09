@@ -71,6 +71,7 @@ from app.modules.ai.rag.query import apply_query_rewrite, build_rewrite_llm
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.reasoning import ReasoningChatOpenAI
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
+from app.modules.ai.tooling.registry import tool_capability
 from app.modules.ai.tools import build_tools
 
 
@@ -153,6 +154,8 @@ class AiChatService:
                         "step_id": uuid4().hex,
                         "kind": StepKind.RETRIEVAL.value,
                         "name": KNOWLEDGE_TOOL,
+                        # 与流式路径同源（registry 反查），保证两条路径 steps 字段一致
+                        "capability": tool_capability(KNOWLEDGE_TOOL),
                         "status": "done",
                         "output": summary,
                         "cost_ms": None,

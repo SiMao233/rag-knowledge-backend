@@ -16,9 +16,24 @@
 否则模型会把空返回理解为「不受约束」，转用自己的预训练知识作答（正是要堵的幻觉来源）。
 """
 
+from collections.abc import Callable
+from typing import Any
+
 from langchain_core.tools import tool
 
 from app.modules.ai.rag.grounding import NO_EVIDENCE_TOOL_TEXT
+from app.modules.ai.tooling.registry import (
+    KNOWLEDGE_RETRIEVAL_TOOL,
+    TOOL_REGISTRY,
+    WEB_SEARCH_TOOL,
+)
+
+# 工具工厂表：key 必须与 `TOOL_REGISTRY` 的 key 一致（一致性由测试守卫）。
+# 工厂签名统一为 `(config, cited) -> LangChain 工具`，用不到的入参忽略即可。
+TOOL_FACTORIES: dict[str, Callable[[dict, dict], Any]] = {
+    KNOWLEDGE_RETRIEVAL_TOOL: lambda config, cited: _knowledge_retrieval_tool(config, cited),
+    WEB_SEARCH_TOOL: lambda config, cited: _web_search_tool(),
+}
 
 
 def build_tools(config: dict, cited: dict[str, int] | None = None) -> list:
@@ -30,12 +45,22 @@ def build_tools(config: dict, cited: dict[str, int] | None = None) -> list:
     """
     if cited is None:
         cited = {"n": 0}
-    enabled = set(config.get("tools") or [])
-    tools = []
-    if "knowledge_retrieval" in enabled:
-        tools.append(_knowledge_retrieval_tool(config, cited))
-    if "web_search" in enabled:
-        tools.append(_web_search_tool())
+    enabled = config.get("tools") or []
+    seen: set[str] = set()
+    tools: list = []
+    for tool_name in enabled:
+        if not tool_name or tool_name in seen:
+            continue
+        seen.add(tool_name)
+        # 元数据以 TOOL_REGISTRY 为准（唯一来源），实现从 TOOL_FACTORIES 取
+        if tool_name not in TOOL_REGISTRY:
+            # 兼容现状：未知工具名不会报错，而是被静默忽略（写侧已做校验）。
+            continue
+        factory = TOOL_FACTORIES.get(tool_name)
+        if factory is None:
+            # 已注册但当前没有可执行实现；该不变式由测试守卫，运行时同样静默跳过。
+            continue
+        tools.append(factory(config, cited))
     return tools
 
 

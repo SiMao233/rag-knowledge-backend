@@ -10,10 +10,12 @@ from fastapi import APIRouter
 
 from app.modules.ai.chat.api import router as chat_router
 from app.modules.ai.conversation.api import router as conversation_router
+from app.modules.ai.tooling.api import router as tooling_router
 
 # AI 能力总路由（URL 前缀 /ai）
 router = APIRouter(prefix="/ai")
 
-# 聚合子模块路由：/ai/chat、/ai/conversations/*
+# 聚合子模块路由：/ai/chat、/ai/conversations/*、/ai/tools/*
 router.include_router(chat_router)
 router.include_router(conversation_router)
+router.include_router(tooling_router)

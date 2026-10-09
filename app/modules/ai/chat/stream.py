@@ -74,6 +74,7 @@ from app.modules.ai.rag.grounding import (
 from app.modules.ai.rag.query import apply_query_rewrite
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
+from app.modules.ai.tooling.registry import tool_capability
 from app.modules.ai.tools import build_tools
 
 # ---- 旁路能力：独立短会话落库（不得影响流式结果）----
@@ -257,6 +258,7 @@ async def _stream_tool_mode(
         # 工具执行结果 → tool done（附带结果摘要与该步耗时）
         if isinstance(chunk, ToolMessage):
             step_id = chunk.tool_call_id or chunk.name or "tool"
+            capability = tool_capability(chunk.name)
             yield StreamEvent(
                 "tool",
                 AiStreamToolOut(
@@ -267,6 +269,7 @@ async def _stream_tool_mode(
                         chunk_text(chunk)[:TOOL_OUTPUT_LIMIT],
                         # 知识库检索工具的结构化来源放在 artifact（不进模型上下文）
                         chunk.artifact if isinstance(chunk.artifact, list) else None,
+                        capability=capability,
                     )
                 ),
             )
@@ -284,6 +287,7 @@ async def _stream_tool_mode(
             call_id = call.get("id")
             if name and call_id and call_id not in started_tools:
                 started_tools.add(call_id)
+                capability = tool_capability(name)
                 yield StreamEvent(
                     "tool",
                     AiStreamToolOut(
@@ -293,6 +297,7 @@ async def _stream_tool_mode(
                             StepKind.TOOL.value,
                             # 锚点：该步被触发时已产出的推理字符数（决定它插在思考文本的哪个位置）
                             sum(map(len, reasoning_parts)),
+                            capability=capability,
                         )
                     ),
                 )
@@ -371,7 +376,13 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 StreamEvent(
                     "tool",
                     AiStreamToolOut(
-                        **collector.start(step_id, KNOWLEDGE_TOOL, StepKind.RETRIEVAL.value, 0)
+                        **collector.start(
+                            step_id,
+                            KNOWLEDGE_TOOL,
+                            StepKind.RETRIEVAL.value,
+                            0,
+                            capability=tool_capability(KNOWLEDGE_TOOL),
+                        )
                     ),
                 )
             )
@@ -404,6 +415,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                             StepKind.RETRIEVAL.value,
                             summary,
                             build_sources(hits, start) or None,
+                            capability=tool_capability(KNOWLEDGE_TOOL),
                         )
                     ),
                 )

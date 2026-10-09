@@ -28,6 +28,7 @@ from enum import StrEnum
 
 from pydantic import Field
 
+from app.common.enums import CapabilityCode
 from app.common.schema import ApiOutModel
 
 
@@ -102,6 +103,10 @@ class AiStepOut(ApiOutModel):
 
     # ---- 动作（retrieval / tool）专用 ----
     name: str = Field(default="", description="工具名；thinking 条目为空串")
+    capability: CapabilityCode | None = Field(
+        default=None,
+        description="工具能力（来自 Registry）；thinking 条目为 null",
+    )
     output: str | None = Field(default=None, description="结果摘要（超长已截断）")
     cost_ms: int | None = Field(default=None, description="该步耗时（毫秒）")
     reasoning_offset: int | None = Field(
@@ -217,22 +222,19 @@ def build_timeline(steps: list[dict] | None, reasoning: str | None) -> list[dict
             continue
         offset = int(step.get("reasoning_offset") or 0)
         offset = max(0, min(offset, len(text)))
-        actions.append(
-            (
-                offset,
-                {
-                    "step_id": step.get("step_id") or "step",
-                    "kind": step.get("kind") or StepKind.TOOL.value,
-                    "status": step.get("status") or "done",
-                    "name": step.get("name") or "",
-                    "output": step.get("output"),
-                    "cost_ms": step.get("cost_ms"),
-                    "reasoning_offset": offset,
-                    # 来源是落库快照，原样透传（第二期及更早的数据没有该键 → None）
-                    "sources": step.get("sources"),
-                },
-            )
-        )
+        payload = {
+            "step_id": step.get("step_id") or "step",
+            "kind": step.get("kind") or StepKind.TOOL.value,
+            "status": step.get("status") or "done",
+            "name": step.get("name") or "",
+            "capability": step.get("capability"),
+            "output": step.get("output"),
+            "cost_ms": step.get("cost_ms"),
+            "reasoning_offset": offset,
+            # 来源是落库快照，原样透传（第二期及更早的数据没有该键 → None）
+            "sources": step.get("sources"),
+        }
+        actions.append((offset, payload))
 
     segments = _split_at(split_reasoning_segments(text), {pos for pos, _ in actions})
 

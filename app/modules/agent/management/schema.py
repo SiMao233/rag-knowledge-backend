@@ -2,9 +2,9 @@
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer
+from pydantic import ConfigDict, Field, field_serializer, model_validator
 
-from app.common.enums import AgentStatus
+from app.common.enums import AGENT_TYPE_CAPABILITIES, AgentStatus, AgentType, CapabilityCode
 from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
 
 
@@ -13,14 +13,40 @@ class AgentConfig(ApiInModel):
 
     继承 ApiInModel：入参支持驼峰（systemPrompt / maxTokens / knowledgeIds），
     同时兼容 snake_case；出参统一序列化为驼峰，与 API 风格一致。
+
+    兼容策略：
+    - 历史配置中没有 `agent_type` / `capabilities` 时，自动按 `general` 处理；
+    - 为空的 `capabilities` 会按 `AgentType` 的默认能力推导；
+    - JSON 仍然输出字符串值，不暴露 Python Enum 对象。
     """
 
+    agent_type: AgentType = Field(default=AgentType.GENERAL, description="Agent 默认能力类型")
+    capabilities: list[CapabilityCode] = Field(
+        default_factory=list, description="显式声明的能力集合（为空时由 agent_type 推导默认能力）"
+    )
     system_prompt: str = Field(default="", description="系统提示词")
     temperature: float = Field(default=0.7, ge=0, le=2, description="采样温度")
     max_tokens: int = Field(default=2048, ge=1, description="最大输出 token")
     tools: list[str] = Field(default_factory=list, description="启用的工具列表")
     knowledge_ids: list[UUID] = Field(default_factory=list, description="关联知识库 ID 列表")
     memory: dict = Field(default_factory=dict, description="记忆配置")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_config(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if "agent_type" not in data or not data["agent_type"]:
+            data["agent_type"] = AgentType.GENERAL.value
+        if "capabilities" not in data:
+            data["capabilities"] = []
+        return data
+
+    @model_validator(mode="after")
+    def _apply_default_capabilities(self):
+        if not self.capabilities:
+            self.capabilities = list(AGENT_TYPE_CAPABILITIES.get(self.agent_type, set()))
+        return self
 
     @field_serializer("knowledge_ids")
     def serialize_knowledge_ids(self, value: list[UUID]) -> list[str]:

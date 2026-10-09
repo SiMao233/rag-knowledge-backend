@@ -65,6 +65,42 @@ class AgentVersionStatus(BaseEnum):
     PUBLISHED = "published" # 已发布（不可修改）
 
 
+class CapabilityCode(BaseEnum):
+    """Agent / Tool 能力枚举。
+
+    语义说明：
+    - `AGENT_TYPE_CAPABILITIES` 仅表示默认能力，不是严格白名单；
+    - 允许 `general + web_search` 这类组合正常存在；
+    - 但非法能力值仍然被 Pydantic / 业务校验拒绝。
+    """
+
+    KNOWLEDGE_RETRIEVAL = "knowledge_retrieval"
+    WEB_SEARCH = "web_search"
+    DATA_ANALYSIS = "data_analysis"
+    VISUALIZATION = "visualization"
+    BUSINESS_QUERY = "business_query"
+
+
+class AgentType(BaseEnum):
+    """Agent 默认能力类型。
+
+    `AGENT_TYPE_CAPABILITIES` 是默认能力集合，不是严格 allowlist。
+    """
+
+    GENERAL = "general"
+    DATA_ANALYSIS = "data_analysis"
+
+
+AGENT_TYPE_CAPABILITIES: dict[AgentType, list[CapabilityCode]] = {
+    AgentType.GENERAL: [CapabilityCode.KNOWLEDGE_RETRIEVAL],
+    AgentType.DATA_ANALYSIS: [
+        CapabilityCode.KNOWLEDGE_RETRIEVAL,
+        CapabilityCode.DATA_ANALYSIS,
+        CapabilityCode.VISUALIZATION,
+    ],
+}
+
+
 class DocumentStatus(BaseEnum):
     """知识库文档处理状态（切分/向量化流程）。
 

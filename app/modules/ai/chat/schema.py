@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import Field, field_serializer
 
+from app.common.enums import CapabilityCode
 from app.common.schema import ApiInModel, ApiOutModel
 from app.modules.ai.rag.grounding import AiGroundingOut
 from app.modules.ai.steps import AiSourceOut, AiStepOut, StepKind
@@ -105,6 +106,10 @@ class AiStreamToolOut(AiStreamEventOut):
         description="步骤类型：retrieval（后端预检索）/ tool（模型发起的工具调用）",
     )
     name: str = Field(description="工具名（knowledge_retrieval / web_search 等）")
+    capability: CapabilityCode | None = Field(
+        default=None,
+        description="工具能力（来自 Tool Registry，便于前端按能力分支展示）",
+    )
     status: str = Field(description="状态：running（开始）/ done（结束）")
     output: str | None = Field(default=None, description="结果摘要（status=done 时，超长会截断）")
     cost_ms: int | None = Field(default=None, description="该步耗时（毫秒，仅 status=done 时有值）")
