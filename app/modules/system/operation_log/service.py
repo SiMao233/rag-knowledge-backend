@@ -8,6 +8,7 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.pagination import PageParams, PageResult
+from app.core.http import get_client_ip
 from app.middleware.authentication import UserContext
 from app.modules.system.operation_log.model import OperationLog
 from app.modules.system.operation_log.repository import OperationLogRepository
@@ -41,7 +42,7 @@ class OperationLogService:
             target_id=target_id,
             method=request.method if request else None,
             path=request.url.path if request else None,
-            ip=request.client.host if request and request.client else None,
+            ip=get_client_ip(request) if request else None,
             detail=json.dumps(detail, ensure_ascii=False) if detail else None,
             status=status,
             error_msg=error_msg,

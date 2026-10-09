@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.common.response import ApiResponse, success
 from app.core.database import get_db
 from app.core.exceptions import UnauthorizedError
+from app.core.http import get_client_ip
 from app.core.redis import get_redis
 from app.core.security import load_public_key_pem, rsa_decrypt_password
 from app.middleware.authentication import CurrentUserDep
@@ -44,7 +45,7 @@ async def login(
 ) -> ApiResponse[TokenOut]:
     # 前端用公钥加密密码传输，此处先用私钥解密还原明文，再交给 Service 走 bcrypt 校验
     req.password = rsa_decrypt_password(req.password)
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request)
     return success(data=await service.login(req, client_ip), message="登录成功")
 
 
