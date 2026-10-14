@@ -28,6 +28,11 @@ FINISH_ERROR = "error"
 # 证据不足直接拒答（后端固定文案，未调用 LLM）——与 FINISH_STOP 区分，前端可据此渲染「未作答」态
 FINISH_ABSTAIN = "abstain"
 
+# 「非正常完成」的内部结束原因：客户端取消（断开连接 / 主动「停止生成」，CancelledError）
+# 与消费者显式关闭生成器（GeneratorExit）。**仅供内部用量归类**，不会出现在任何 SSE 事件里
+# （两条路径都不推 `done`，故 `done.finishReason` 的对外取值集合仍为 stop / abstain / error）。
+FINISH_CANCELLED = "cancelled"
+
 # 知识库检索的工具名 / 事件名（预检索与 knowledge_retrieval 工具同名，前端展示统一）
 KNOWLEDGE_TOOL = "knowledge_retrieval"
 

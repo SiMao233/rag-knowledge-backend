@@ -10,8 +10,9 @@
 执行流程：`meta` →（预检索 `tool`）→ 证据不足则 ABSTAIN（后端固定文案，**不调用 LLM**），
 否则按 `config.tools` 走工具模式或纯 RAG → `reasoning` / `delta` 增量 → `done`
 （带步骤时间线、耗时、用量与 `grounding` 引用审计）。
-流中途异常转 `error` 事件（HTTP 仍 200）；客户端中断（`CancelledError`）不发 `done`，
-但会在 `finally` 里屏蔽取消、落库已生成内容。
+流中途异常转 `error` 事件（HTTP 仍 200）；客户端中断（`CancelledError`）或**消费者显式关闭生成器**
+（`GeneratorExit`）都不发 `done`，但会在 `finally` 里屏蔽取消、落库已生成内容，
+并把用量记为失败（`FINISH_CANCELLED`，仅内部使用）。
 每个事件都带单调递增的 `seq`（由 `_emit` 统一发号，预检索与模型事件共用同一序号空间）。
 
 口径一致性（与同步路径 `service.py` 必须一致，否则 `done` 与历史接口对不上）：
@@ -43,6 +44,7 @@ from app.modules.ai.chat.messages import (
 )
 from app.modules.ai.chat.runtime import (
     FINISH_ABSTAIN,
+    FINISH_CANCELLED,
     FINISH_ERROR,
     FINISH_STOP,
     KNOWLEDGE_TOOL,
@@ -316,7 +318,8 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     """流式执行对话，产出 SSE 事件：meta → (reasoning) → (tool) → delta… → done。
 
     - 流中途异常不再抛出（响应已开始，改不了状态码）：转 `error` 事件后正常收尾；
-    - 客户端中断（CancelledError）不发 done，但会把已生成内容落库；
+    - 客户端中断（CancelledError）与消费者显式关闭生成器（GeneratorExit）都不发 done，
+      但会把已生成内容落库，且用量记为失败（内部 `FINISH_CANCELLED`）；
     - 落库用独立短会话 + 取消屏蔽（shield），保证中断时也能写入部分内容；
       只检索、未产出正文就被中断时同样落库（steps 非空即写）；
     - 绑定知识库则先统一检索（两种模式一致），避免工具模式下模型不调工具就"没检索直接答"；
@@ -455,8 +458,13 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 no_evidence_note=no_evidence_note,
             ):
                 yield _emit(event)
-    except asyncio.CancelledError:
-        # 客户端断开：不发 done（连接已断），交由 finally 落库已生成内容
+    except (asyncio.CancelledError, GeneratorExit):
+        # 两种「非正常完成」的终止形态，统一归入内部 FINISH_CANCELLED（仅供 finally 归类用量）：
+        #   ① 客户端断开 / 主动「停止生成」→ asyncio.CancelledError（向消费者重抛）；
+        #   ② 消费者显式关闭生成器（agen.aclose()）→ GeneratorExit（**必须**重抛，
+        #      否则会报「async generator ignored GeneratorExit」）。
+        # 本分支不推任何事件，对外协议不变；两条路径的差异只在发起方（取消 vs 关闭）。
+        finish_reason = FINISH_CANCELLED
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转 error 事件
         logger.exception("AI 流式对话失败 agent_id={} model={}", ctx.agent_id, ctx.model_code)
@@ -483,7 +491,9 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 usage,
                 message_id=message_id,
                 latency_ms=round((time.perf_counter() - ctx.started_at) * 1000),
-                status=0 if finish_reason == FINISH_ERROR else 1,
+                # 只有「正常完成」与「证据不足拒答」算成功；业务异常与客户端取消都记失败（正向判断，
+                # 新增结束原因时默认归为失败，避免静默把中断算成成功）
+                status=1 if finish_reason in (FINISH_STOP, FINISH_ABSTAIN) else 0,
             )
 
     reasoning_text = "".join(reasoning_parts)
