@@ -4,7 +4,9 @@
 而现有依赖方向是 chat → conversation，若放 chat 再由 conversation 反向 import 会形成模块环。
 
 `kind` 语义（三者混排在同一条 `steps` 时间线里，务必与前端对齐）：
-- `thinking`：模型的思考文本片段，**只带 {start, end} 区间**，文本本体在同消息的 `reasoning` 字段里；
+- `thinking`：模型的思考文本片段，**只带 {start, end} 区间**，文本本体在同消息的 `reasoning` 字段里。
+  切分**只由动作锚点驱动**（`reasoning_offset` 落在思考内部才下刀）：思考中间没有动作落点时，
+  整段思考就是一个区间 —— 不做「空行 / 编号行」这类启发式切分，避免把连续思考切成一堆无意义气泡；
 - `retrieval`：**后端**在进入模型前无条件执行的预检索（读了 config.knowledge_ids），
   它不是模型发起的工具调用，UI 上不应表述为「模型调用了工具」；
 - `tool`：**模型**通过 tool_calls 自主发起的工具调用（knowledge_retrieval / web_search）。
@@ -23,7 +25,6 @@
 - 渲染 thinking 必须同时取同消息的 `reasoning` 字段（`reasoning[start:end]`）。
 """
 
-import re
 from enum import StrEnum
 
 from pydantic import Field
@@ -126,11 +127,7 @@ class AiStepOut(ApiOutModel):
     end: int | None = Field(default=None, description="思考片段在 reasoning 中的结束下标（不含）")
 
 
-# ---- 纯函数：思考分段 + 时间线合并 ----
-# 编号列表行（如 "1. xxx" / "2、xxx" / "3) xxx"）
-_ORDERED_LINE = re.compile(r"^\s*\d+[.、)]\s*")
-# 空行分隔（段落边界，允许行内有空白字符）
-_BLANK_SEPARATOR = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
+# ---- 纯函数：时间线合并（思考切分只由动作锚点驱动）----
 
 
 def _trim(text: str, start: int, end: int) -> tuple[int, int]:
@@ -142,59 +139,8 @@ def _trim(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _blank_blocks(text: str) -> list[tuple[int, int]]:
-    """按空行切块，返回每块去首尾空白后的 (start, end)，丢弃空块。"""
-    raw: list[tuple[int, int]] = []
-    pos = 0
-    for match in _BLANK_SEPARATOR.finditer(text):
-        raw.append((pos, match.start()))
-        pos = match.end()
-    raw.append((pos, len(text)))
-
-    blocks: list[tuple[int, int]] = []
-    for start, end in raw:
-        start, end = _trim(text, start, end)
-        if end > start:
-            blocks.append((start, end))
-    return blocks
-
-
-def _content_lines(text: str, start: int, end: int) -> list[tuple[int, int]]:
-    """块内所有非空行去首尾空白后的 (start, end)。"""
-    lines: list[tuple[int, int]] = []
-    pos = start
-    while pos < end:
-        newline = text.find("\n", pos, end)
-        line_end = end if newline < 0 else newline
-        line_start, line_end = _trim(text, pos, line_end)
-        if line_end > line_start:
-            lines.append((line_start, line_end))
-        pos = line_end + 1
-    return lines
-
-
-def split_reasoning_segments(text: str) -> list[tuple[int, int]]:
-    """把思考原文切成若干片段区间（纯函数，前后端约定一致）。
-
-    规则：
-    1. 先按空行切段；
-    2. 若某段内**全部**是编号行且 ≥2 行 → 逐行再拆（对应 ReAct 式 "1. … 2. …" 提纲）；
-    3. 丢弃纯空白片段。
-
-    返回 `[(start, end), ...]`：`text` 的字符区间（不含分隔空行），顺序递增、互不重叠。
-    """
-    segments: list[tuple[int, int]] = []
-    for block_start, block_end in _blank_blocks(text):
-        lines = _content_lines(text, block_start, block_end)
-        if len(lines) >= 2 and all(_ORDERED_LINE.match(text[s:e]) for s, e in lines):
-            segments.extend(lines)
-        else:
-            segments.append((block_start, block_end))
-    return segments
-
-
 def _split_at(segments: list[tuple[int, int]], cuts: set[int]) -> list[tuple[int, int]]:
-    """在给定位置切开跨界片段（保证动作能插在段落中间）。"""
+    """在给定位置切开片段（保证动作能插在思考中间）。"""
     out: list[tuple[int, int]] = []
     for start, end in segments:
         prev = start
@@ -209,8 +155,12 @@ def build_timeline(steps: list[dict] | None, reasoning: str | None) -> list[dict
     """把「动作步骤」与「思考片段」合并成一条按位置排序的时间线（纯函数）。
 
     - `steps`：落库形态的动作列表（retrieval / tool），各带 `reasoning_offset`；缺失按 0 处理；
-    - `reasoning`：思考全文；先切片段，再按动作偏移**劈开**跨界片段，最后交错排序；
+    - `reasoning`：思考全文；**切分只由动作锚点驱动** —— 只在有动作落点的位置分开，
+      没有动作落在思考中间就保持一整块（不再按空行 / 编号行做启发式切分）；
     - **同一位置时动作在前**：offset=P 表示 `reasoning[0:P]` 在动作之前、`reasoning[P:]` 在其后。
+
+    锚点只认**落在思考内部**的位置（`0 < offset < len(text)`）：预检索的 offset 恒为 0，
+    它劈不开任何片段，因此「只是自动检索过」不会把思考切碎。
 
     返回的 dict 键为 snake_case（出参由 Pydantic 转驼峰），只含 `AiStepOut` 的字段。
     """
@@ -236,7 +186,13 @@ def build_timeline(steps: list[dict] | None, reasoning: str | None) -> list[dict
         }
         actions.append((offset, payload))
 
-    segments = _split_at(split_reasoning_segments(text), {pos for pos, _ in actions})
+    # 只在思考**内部**下刀；没有内部锚点 → 整块（空思考则无片段）
+    cuts = {pos for pos, _ in actions if 0 < pos < len(text)}
+    segments: list[tuple[int, int]] = []
+    for start, end in _split_at([(0, len(text))], cuts):
+        start, end = _trim(text, start, end)
+        if end > start:
+            segments.append((start, end))
 
     # (位置, 次序, 载荷)：次序 0=动作、1=思考片段，同位置时动作排前面
     events: list[tuple[int, int, dict]] = [(pos, 0, payload) for pos, payload in actions]

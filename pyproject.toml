@@ -63,6 +63,7 @@ pythonpath = ["."]
 # 需要真实环境（MySQL + Qdrant + embedding）的 RAG 评测用例：见 tests/rag/README.md
 markers = [
     "rag_eval: RAG 检索层评测（需真实 MySQL / Qdrant / embedding；环境不可达时自动 skip）",
+    "sse_integration: SSE 集成用例（真实 uvicorn / 真实 MySQL）；需 SSE_IT_ENABLED=1 才运行，见 tests/integration 说明",
 ]
 
 [tool.mypy]

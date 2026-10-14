@@ -157,7 +157,10 @@ class AiStreamDoneOut(AiStreamEventOut):
     model: str = Field(default="", description="实际使用的模型标识")
     finish_reason: str = Field(
         default="stop",
-        description="结束原因：stop（正常）/ length（截断）/ abstain（证据不足拒答）/ error（出错）",
+        description=(
+            "结束原因：stop（正常）/ abstain（证据不足拒答）/ error（出错）；"
+            "length 为预留值，当前实现不产生"
+        ),
     )
     usage: AiStreamUsageOut | None = Field(default=None, description="token 用量（可选）")
     grounding: AiGroundingOut | None = Field(
