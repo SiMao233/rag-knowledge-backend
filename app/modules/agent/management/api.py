@@ -10,6 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.enums import AGENT_TYPE_CAPABILITIES, AGENT_TYPE_LABELS, AgentType
 from app.common.pagination import PageResult
 from app.common.response import ApiResponse, success
 from app.core.database import get_db
@@ -23,6 +24,7 @@ from app.modules.agent.management.schema import (
     AgentQuery,
     AgentRunOut,
     AgentRunRequest,
+    AgentTypeOption,
     AgentUpdate,
     AgentVersionOut,
     AgentVersionSwitch,
@@ -75,6 +77,29 @@ async def create_agent(
         detail={"code": result.code, "name": result.name}, request=request,
     )
     return success(data=result, message="创建成功")
+
+
+@router.get(
+    "/agent-types",
+    response_model=ApiResponse[list[AgentTypeOption]],
+    summary="Agent 类型元数据",
+    dependencies=[Depends(require_permissions(PermissionCode.AGENT_LIST))],
+)
+# Agent 类型元数据（静态路径，**必须注册在 /{agent_id} 之前**，否则会被 UUID 路径吞掉）：
+# 数据源只有 `app.common.enums` 的常量（不查库、不引 service 层，与 ai/tooling/api.py 同一做法），
+# 供配置页渲染「Agent 类型」下拉，以及按「工具能力 ∈ 该类型默认能力」求交得到推荐工具。
+# 注意：`capabilities` 是**默认能力集合**，不是 Agent 当前实际启用的能力（实际启用看 config.tools）。
+async def list_agent_types() -> ApiResponse[list[AgentTypeOption]]:
+    return success(
+        data=[
+            AgentTypeOption(
+                type=agent_type,
+                label=AGENT_TYPE_LABELS[agent_type],
+                capabilities=list(AGENT_TYPE_CAPABILITIES[agent_type]),
+            )
+            for agent_type in AgentType
+        ]
+    )
 
 
 # ---- 详情 / 更新 / 删除（id 放最后）----

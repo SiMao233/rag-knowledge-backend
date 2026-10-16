@@ -54,6 +54,23 @@ class AgentConfig(ApiInModel):
         return [v.hex for v in value]
 
 
+class AgentTypeOption(ApiOutModel):
+    """Agent 类型元数据（配置页「Agent 类型」下拉 + 「推荐工具」求交的数据源）。
+
+    字段语义（**务必与前端区分**）：
+    - `type`：Agent 类型标识，取值与 `AgentConfig.agent_type` 一致；
+    - `capabilities`：该类型的**默认能力集合**，不代表 Agent 当前实际启用的能力；
+      Agent 实际启用哪些工具看 `config.tools`（能力是声明与分组视图，运行时不读取）；
+    - `label`：展示名，来自 `AGENT_TYPE_LABELS`，前端直接渲染即可，无需再维护一份映射。
+    """
+
+    type: AgentType = Field(description="Agent 类型标识（general / data_analysis）")
+    label: str = Field(description="类型展示名（如 通用 / 数据分析）")
+    capabilities: list[CapabilityCode] = Field(
+        description="该类型的默认能力集合（注意：不是 Agent 当前实际启用的能力，实际启用看 config.tools）"
+    )
+
+
 class AgentCreate(ApiInModel):
     """创建 Agent 入参（新建即草稿，状态由生命周期动作管理）。"""
 
