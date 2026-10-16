@@ -22,6 +22,7 @@
 """
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -36,6 +37,7 @@ from app.modules.ai.analytics.registry import (
     DATA_SOURCE,
     AnalyticsError,
     AppliedFilters,
+    ChartType,
     DimensionCode,
     MetricCode,
     MetricSpec,
@@ -50,6 +52,9 @@ from app.modules.usage.model import AiUsageRecord
 
 # 模型未指定 limit 时的默认分组数
 DEFAULT_LIMIT = 20
+# 时间维度的默认行数：覆盖「近 30 天 / 自然月」的最长窗口（本月可能 31 天），
+# 否则整月趋势会被默认 20 行截断（前端拿到 truncated=true 也画不出完整趋势）
+DEFAULT_DAY_LIMIT = 31
 # 分组名展示上限（agent_name 最长 255，直接拼表会把上下文塞满）
 NAME_LIMIT = 40
 # 返回给模型的文本总长上限（表格过长时从尾部裁剪并标注）
@@ -64,16 +69,22 @@ CITATION_RULE = (
 
 @dataclass
 class GroupRow:
-    """一个分组的查询结果（只保留展示所需的名称与数值）。"""
+    """一个分组的查询结果（只保留展示所需的名称与数值）。
+
+    `value`：**主指标**的值（既有渲染 / 载荷 / 断言继续用它）；
+    `values`：指标码 → 值（**含主指标**，单指标查询也填），多指标渲染与 `series` 载荷读它。
+    """
 
     name: str
     value: Any
+    values: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class GroupResult:
     """一次分组查询的结果（已按展示顺序排好，且已按上限裁剪）。"""
 
+    # 主指标（排序依据）；既有调用点继续用 `metric`，多指标的其余指标在 `extra_metrics`
     metric: MetricCode
     dimension: DimensionCode
     window: TimeWindow
@@ -84,23 +95,40 @@ class GroupResult:
     filters: list[str] = field(default_factory=list)
     # **生效**的排序方向：时间维度恒为 `asc`（展示顺序），其余沿用入参
     sort: SortOrder = SortOrder.DESC
+    # 主指标之后的额外指标（去重、按首次出现顺序；单指标查询为空列表）
+    extra_metrics: list[MetricCode] = field(default_factory=list)
+
+    @property
+    def metrics(self) -> list[MetricCode]:
+        """本次查询的全部指标（**主指标在前**，无重复）。"""
+        return [self.metric, *self.extra_metrics]
 
 
-def clamp_limit(limit: int | None) -> int:
-    """把请求的分组数夹紧到 `[1, analytics_max_rows]`（超限夹紧，不报错）。"""
+def default_limit(dimension: DimensionCode | str) -> int:
+    """按维度给默认行数：时间维度 31（覆盖近 30 天 / 自然月），其余维度 20。"""
+    return DEFAULT_DAY_LIMIT if dimension_spec(dimension).chronological else DEFAULT_LIMIT
+
+
+def clamp_limit(limit: int | None, *, dimension: DimensionCode | str | None = None) -> int:
+    """把请求的分组数夹紧到 `[1, analytics_max_rows]`（超限夹紧，不报错）。
+
+    `limit` 为 `None`（模型没传）时按维度取默认值（见 `default_limit`）；
+    显式传值的行为与改造前一致（含非法值回落到默认、`0` / 负数夹到 1）。
+    """
     upper = max(1, int(get_settings().analytics_max_rows))
+    fallback = min(default_limit(dimension) if dimension is not None else DEFAULT_LIMIT, upper)
     if limit is None:
-        return min(DEFAULT_LIMIT, upper)
+        return fallback
     try:
         value = int(limit)
     except (TypeError, ValueError):
-        return min(DEFAULT_LIMIT, upper)
+        return fallback
     return max(1, min(value, upper))
 
 
 def build_group_query(
     *,
-    metric: MetricCode | str,
+    metrics: Sequence[MetricCode | str],
     dimension: DimensionCode | str,
     start: datetime,
     end: datetime,
@@ -109,19 +137,27 @@ def build_group_query(
     filters: AppliedFilters | None = None,
     sort: SortOrder | str = SortOrder.DESC,
 ) -> Select:
-    """按白名单拼一条分组聚合语句（多取一行用于判定截断）。"""
-    metric_meta = metric_spec(metric)
+    """按白名单拼一条分组聚合语句（多取一行用于判定截断）。
+
+    `metrics` 非空且**主指标在前**（调用方用 `registry.resolve_metrics` 归一）：每个指标产出一列
+    `metric_<指标码>`；排序用**主指标**（`metrics[0]`），多指标时不按合计排。
+    单指标时生成的语句与改造前逐字一致（由 `tests/test_analytics_query.py` 的冻结断言守卫）。
+    """
+    metric_specs = _metric_specs_of(metrics)
     dimension_meta = dimension_spec(dimension)
     key = dimension_meta.key()
     name = dimension_meta.name()
-    # 别名按指标命名（metric_total_tokens 等）：SQL 自解释，也便于断言「排序用的是所选指标」
-    value = metric_meta.expression().label(f"metric_{metric_meta.code.value}")
+    # 别名按指标命名（metric_total_tokens 等）：SQL 自解释，也便于断言「排序用的是主指标」。
+    # 聚合表达式一律取自注册表（受控定义），模型输入只用于**选**指标，不会拼进 SQL 片段。
+    values = [
+        spec.expression().label(f"metric_{spec.code.value}") for spec in metric_specs
+    ]
 
-    # 只 SELECT 展示要用的两列：分组键只参与 GROUP BY / ORDER BY，不产出给调用方。
+    # 只 SELECT 展示要用的列（分类轴名称 + 每个指标一列）：分组键只参与 GROUP BY / ORDER BY。
     # `select_from` 显式钉住左表：组织维度的展示名来自 sys_organization，若靠列推断 FROM，
     # 下面的 outerjoin 会因「多个 FROM 都可连接」而报二义错误。
     stmt: Select = (
-        select(name.label("group_name"), value)
+        select(name.label("group_name"), *values)
         .select_from(AiUsageRecord)
         .where(AiUsageRecord.create_time >= start, AiUsageRecord.create_time < end)
     )
@@ -138,15 +174,23 @@ def build_group_query(
         # 这里若跟随 `sort` 就会变成「最早的 N 天」，与「最近 N 天」语义相反。
         order = key.desc()
     else:
-        # 排序方向决定取 Top-N 还是 Bottom-N（不只是展示顺序）
-        order = value.desc() if SortOrder(sort) is SortOrder.DESC else value.asc()
+        # 排序方向决定取 Top-N 还是 Bottom-N（不只是展示顺序）；多指标按**主指标**排
+        order = values[0].desc() if SortOrder(sort) is SortOrder.DESC else values[0].asc()
     return stmt.group_by(key, name).order_by(order).limit(limit + 1)
+
+
+def _metric_specs_of(metrics: Sequence[MetricCode | str]) -> list[MetricSpec]:
+    """把指标码列表转成元数据列表（非白名单取值抛可读原因；空列表属调用方错误）。"""
+    specs = [metric_spec(item) for item in metrics]
+    if not specs:
+        raise AnalyticsError("至少需要一个指标")
+    return specs
 
 
 async def run_group_query(
     db: AsyncSession,
     *,
-    metric: MetricCode | str,
+    metrics: Sequence[MetricCode | str],
     dimension: DimensionCode | str,
     window: TimeWindow,
     scope_user_id: UUID | None,
@@ -155,11 +199,11 @@ async def run_group_query(
     sort: SortOrder | str = SortOrder.DESC,
 ) -> GroupResult:
     """执行分组查询：夹紧上限 → 强制超时 → 判定截断 → 按展示顺序返回。"""
-    metric_meta = metric_spec(metric)
+    metric_specs = _metric_specs_of(metrics)
     dimension_meta = dimension_spec(dimension)
-    effective = clamp_limit(limit)
+    effective = clamp_limit(limit, dimension=dimension_meta.code)
     stmt = build_group_query(
-        metric=metric,
+        metrics=metrics,
         dimension=dimension,
         start=window.start,
         end=window.end,
@@ -173,16 +217,22 @@ async def run_group_query(
         raw_rows = (await db.execute(stmt)).all()
 
     truncated = len(raw_rows) > effective
-    # 行序：[0]=group_name（分组展示名），[1]=metric_<指标码>（聚合值）
-    rows = [
-        GroupRow(name=_display_name(row[0]), value=row[1])
-        for row in raw_rows[:effective]
-    ]
+    # 行序：[0]=group_name（分组展示名），[1..]=各指标的聚合值（顺序与 `metric_specs` 一致）
+    codes = [spec.code for spec in metric_specs]
+    rows: list[GroupRow] = []
+    for raw in raw_rows[:effective]:
+        values = {
+            spec.code.value: _result_value(spec, raw[index + 1])
+            for index, spec in enumerate(metric_specs)
+        }
+        rows.append(
+            GroupRow(name=_display_name(raw[0]), value=values[codes[0].value], values=values)
+        )
     # 时间维度取的是「最近 N 个」，展示时反转为时间正序（便于读趋势）
     if dimension_meta.chronological:
         rows.reverse()
     return GroupResult(
-        metric=metric_meta.code,
+        metric=codes[0],
         dimension=dimension_meta.code,
         window=window,
         rows=rows,
@@ -190,6 +240,7 @@ async def run_group_query(
         truncated=truncated,
         filters=list(filters.labels) if filters else [],
         sort=SortOrder.ASC if dimension_meta.chronological else SortOrder(sort),
+        extra_metrics=codes[1:],
     )
 
 
@@ -227,8 +278,11 @@ def format_value(metric: MetricSpec, value: Any) -> str:
         return str(value)
 
 
-def build_result_payload(result: GroupResult) -> dict:
+def build_result_payload(result: GroupResult, chart: ChartType | None = None) -> dict:
     """构造给前端的结构化载荷（`ToolMessage.artifact` → `steps[].result`）。
+
+    按指标数量分派形状：**单指标 → `kind=table`（与阶段 4 逐字一致）**；多指标 → `kind=series`。
+    `chart` 是模型给的**展示建议**（只做枚举白名单校验），给了才写进载荷，**不给则不带该键**。
 
     约定（**冻结语义**，前端按此渲染）：
     - 键名一律 camelCase，且落库、SSE 事件、历史读回三处是**同一份**（不做大小写转换）；
@@ -241,26 +295,29 @@ def build_result_payload(result: GroupResult) -> dict:
     - `query.timeRange`：**无时间条件的查询不输出该键**（键缺省 ≠ 无数据）；今天恒存在。
       `endDay` 是**含当天**的展示日期，SQL 仍用左闭右开 `[start, end)`；
     - `query.orderBy.field` 与 `rows` 的键（= `columns[].key`）**同命名空间**：
-      时间维度固定按时间正序（`name`/`asc`），其余按所选指标排序（`value`，方向由工具的 `sort` 决定）；
-    - `metric` / `dimension`：**仅 `kind=table` 有意义**的可选字段；
-    - `kind` 表达**数据结构而非渲染方式**：`kind=table` = 分类轴（`rows[].name`）+ 数值（`rows[].value`），
-      表格 / 柱状 / 折线 / 饼图共用同一份数据（多系列图需新增 `kind`）；
+      时间维度固定按时间正序（`name`/`asc`）；单指标按 `value`、多指标按**主指标码**，
+      方向由工具的 `sort` 决定；
+    - `metric` / `dimension`：**仅 `kind=table` 有意义**的可选字段（`metric` = 主指标）；
+    - `dimension.dataType`（`date` / `category`）**仅多指标（`series`）下发**，单指标载荷逐字不变；
+    - `kind` 表达**数据结构而非渲染方式**：`kind=table` = 分类轴（`rows[].name`）+ 单个数值
+      （`rows[].value`）；`kind=series` = 分类轴 + **每个指标一个系列**（`columns[].key` 即指标码，
+      `rows[].values` 是「指标码 → 数值」的映射，**不得按数组位置关联指标**）；
     - `rowCount` = **实际返回行数**（不含为判定截断而多取的那一行）；`truncated` 表示是否因行数上限省略了数据；
     - 成功但无数据时仍返回本载荷（`rows: []`、`rowCount: 0`），便于前端统一渲染「该区间无数据」。
     """
-    metric = metric_spec(result.metric)
+    metric_specs = _metric_specs_of(result.metrics)
+    metric = metric_specs[0]
     dimension = dimension_spec(result.dimension)
-    return {
-        "kind": ResultKind.TABLE.value,
+    multi = len(metric_specs) > 1
+    payload: dict = {
+        "kind": ResultKind.SERIES.value if multi else ResultKind.TABLE.value,
         "source": DATA_SOURCE,
-        "metric": {
-            "code": metric.code.value,
-            "label": metric.label,
-            "unit": metric.unit,
-            "valueType": "int" if metric.precision == 0 else "decimal",
-            "precision": metric.precision,
+        "metric": _metric_payload(metric),
+        "dimension": {
+            "code": dimension.code.value,
+            "label": dimension.label,
+            **({"dataType": dimension.data_type.value} if multi else {}),
         },
-        "dimension": {"code": dimension.code.value, "label": dimension.label},
         "query": {
             "timeRange": {
                 "label": result.window.label,
@@ -271,20 +328,86 @@ def build_result_payload(result: GroupResult) -> dict:
             "orderBy": (
                 {"field": "name", "direction": SortOrder.ASC.value}
                 if dimension.chronological
-                else {"field": "value", "direction": result.sort.value}
+                else {
+                    "field": "value" if not multi else metric.code.value,
+                    "direction": result.sort.value,
+                }
             ),
         },
-        "columns": [
-            {"key": "name", "label": dimension.label},
-            {"key": "value", "label": f"{metric.label}（{metric.unit}）", "unit": metric.unit},
-        ],
-        "rows": [
-            {"name": row.name, "value": _result_value(metric, row.value)} for row in result.rows
-        ],
+        "columns": (
+            _table_columns(dimension.label, metric)
+            if not multi
+            else [
+                {
+                    "key": spec.code.value,
+                    "label": f"{spec.label}（{spec.unit}）",
+                    "unit": spec.unit,
+                    "valueType": _value_type(spec),
+                    "precision": spec.precision,
+                }
+                for spec in metric_specs
+            ]
+        ),
+        "rows": (
+            [{"name": row.name, "value": _result_value(metric, row.value)} for row in result.rows]
+            if not multi
+            else [
+                {
+                    "name": row.name,
+                    "values": {
+                        spec.code.value: _result_value(
+                            spec, _raw_value(row, spec.code, multi=True)
+                        )
+                        for spec in metric_specs
+                    },
+                }
+                for row in result.rows
+            ]
+        ),
         "rowCount": len(result.rows),
         "truncated": result.truncated,
         "limit": result.limit,
     }
+    if chart is not None:
+        # 展示建议：给了才出现该键（**不得**序列化成 `chart: null`）
+        payload["chart"] = {"type": chart.value}
+    return payload
+
+
+def _table_columns(dimension_label: str, metric: MetricSpec) -> list[dict]:
+    """单指标（`table`）的列定义：分类轴 + 数值列（与阶段 4 逐字一致）。"""
+    return [
+        {"key": "name", "label": dimension_label},
+        {"key": "value", "label": f"{metric.label}（{metric.unit}）", "unit": metric.unit},
+    ]
+
+
+def _metric_payload(metric: MetricSpec) -> dict:
+    """指标元信息（顶层 `metric` 与 `series.columns[]` 共用同一形状）。"""
+    return {
+        "code": metric.code.value,
+        "label": metric.label,
+        "unit": metric.unit,
+        "valueType": _value_type(metric),
+        "precision": metric.precision,
+    }
+
+
+def _value_type(metric: MetricSpec) -> str:
+    """数值类型白名单：计数 / Token → `int`，金额 → `decimal`（前端据此决定是否转数字）。"""
+    return "int" if metric.precision == 0 else "decimal"
+
+
+def _metric_text(metric: MetricSpec) -> str:
+    """摘要里的单个指标描述（单指标时与改造前逐字一致）。"""
+    return f"{metric.label}（{metric.code.value}，单位：{metric.unit}）"
+
+
+def _raw_value(row: GroupRow, code: MetricCode, *, multi: bool) -> Any:
+    """取某指标的**原始值**：多指标读 `row.values`；单指标兼容只填了 `value` 的行。"""
+    if code.value in row.values:
+        return row.values[code.value]
+    return None if multi else row.value
 
 
 def _result_value(metric: MetricSpec, value: Any) -> int | str:
@@ -300,8 +423,13 @@ def _result_value(metric: MetricSpec, value: Any) -> int | str:
 
 
 def render_result(result: GroupResult) -> str:
-    """把查询结果渲染成给模型的可读文本（摘要 + markdown 表格 + 硬约束）。"""
-    metric = metric_spec(result.metric)
+    """把查询结果渲染成给模型的可读文本（摘要 + markdown 表格 + 硬约束）。
+
+    多指标时表格为「维度 | 指标A | 指标B …」；排序 / 截断文案一律按**主指标**口径描述。
+    """
+    metric_specs = _metric_specs_of(result.metrics)
+    metric = metric_specs[0]
+    multi = len(metric_specs) > 1
     dimension = dimension_spec(result.dimension)
     ascending = result.sort is SortOrder.ASC
     if dimension.chronological:
@@ -312,7 +440,7 @@ def render_result(result: GroupResult) -> str:
         sort_note = f"按{metric.label}{'升序' if ascending else '降序'}"
     lines = [
         "数据查询结果",
-        f"- 指标：{metric.label}（{metric.code.value}，单位：{metric.unit}）",
+        f"- 指标：{'、'.join(_metric_text(spec) for spec in metric_specs)}",
         f"- 维度：{dimension.label}（{dimension.code.value}）",
         f"- 区间：{result.window.label}",
     ]
@@ -330,11 +458,18 @@ def render_result(result: GroupResult) -> str:
             lines.append("过滤条件可能过窄：可放宽过滤条件或扩大时间范围后重新调用本工具。")
         return "\n".join(lines)
 
-    header = f"| {dimension.label} | {metric.label}（{metric.unit}） |"
-    table = [header, "| --- | --- |"]
+    headers = [dimension.label, *(f"{spec.label}（{spec.unit}）" for spec in metric_specs)]
+    table = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
     dropped = 0
     for index, row in enumerate(result.rows):
-        candidate = f"| {_clip(row.name, NAME_LIMIT)} | {format_value(metric, row.value)} |"
+        cells = [_clip(row.name, NAME_LIMIT)]
+        cells.extend(
+            format_value(spec, _raw_value(row, spec.code, multi=multi)) for spec in metric_specs
+        )
+        candidate = "| " + " | ".join(cells) + " |"
         if len("\n".join([*lines, *table, candidate])) > RESULT_TEXT_LIMIT:
             dropped = len(result.rows) - index
             break

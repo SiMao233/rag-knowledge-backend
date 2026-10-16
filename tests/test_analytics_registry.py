@@ -7,6 +7,7 @@
 4. 白名单之外的取值与超跨度区间一律**可读拒绝**（`AnalyticsError`）。
 
 阶段 4 追加：过滤字段白名单（`FILTER_SPECS`）的取值 / 文案 / 归一与拒绝行为。
+阶段 5 追加：多指标归一（`resolve_metrics`）与图形建议白名单（`ChartType`）。
 """
 
 from datetime import UTC, datetime, time
@@ -15,11 +16,15 @@ import pytest
 
 from app.common.enums import UsageCallType, UsageDimension
 from app.core.config import get_settings
+from app.modules.ai.analytics import registry as registry_module
 from app.modules.ai.analytics.registry import (
     DIMENSIONS,
     FILTER_SPECS,
+    MAX_EXTRA_METRICS,
     METRICS,
     AnalyticsError,
+    ChartType,
+    DataType,
     DimensionCode,
     FilterCode,
     MetricCode,
@@ -31,6 +36,7 @@ from app.modules.ai.analytics.registry import (
     catalog_text,
     dimension_spec,
     metric_spec,
+    resolve_metrics,
     resolve_time_range,
 )
 from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL
@@ -212,6 +218,66 @@ def test_unknown_enum_filter_values_are_rejected_with_allowed_values() -> None:
     with pytest.raises(AnalyticsError) as call_type_exc:
         build_filters(call_type="rerank")
     assert "chat、tool、embedding" in str(call_type_exc.value)
+
+
+# ---- 多指标归一与图形建议（阶段 5）----
+
+
+def test_chart_types_are_whitelisted_and_listed_in_catalog() -> None:
+    assert [item.value for item in ChartType] == ["bar", "line", "pie"]
+    text = catalog_text()
+    for item in ChartType:
+        assert item.value in text
+
+
+def test_dimension_data_type_matches_chronological_flag() -> None:
+    """分类轴数据类型与「是否时间维度」必须一致（前端据 `dataType` 选轴）。"""
+    for code, spec in DIMENSIONS.items():
+        expected = DataType.DATE if spec.chronological else DataType.CATEGORY
+        assert spec.data_type is expected, code
+
+
+def test_resolve_metrics_keeps_primary_first_and_dedupes() -> None:
+    """主指标恒在首位；与主指标重复 / 额外指标之间重复都只算一次（不报错）。"""
+    assert resolve_metrics(MetricCode.TOTAL_TOKENS) == [MetricCode.TOTAL_TOKENS]
+    assert resolve_metrics("total_tokens", []) == [MetricCode.TOTAL_TOKENS]
+    assert resolve_metrics(
+        MetricCode.TOTAL_TOKENS,
+        [MetricCode.INPUT_TOKENS, MetricCode.TOTAL_TOKENS, "input_tokens"],
+    ) == [MetricCode.TOTAL_TOKENS, MetricCode.INPUT_TOKENS]
+
+
+def test_resolve_metrics_accepts_exactly_the_cap() -> None:
+    """现有目录一共 6 个指标：主指标 + 5 个额外指标正好到达上限，必须放行。"""
+    extra = [code for code in MetricCode if code is not MetricCode.AI_CALLS]
+    assert len(extra) == MAX_EXTRA_METRICS
+    assert resolve_metrics(MetricCode.AI_CALLS, extra) == [MetricCode.AI_CALLS, *extra]
+
+
+def test_resolve_metrics_rejects_more_than_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """去重后仍超上限才拒绝：错误里给出上限与当前个数，模型据此减项重试。
+
+    现有 6 个指标够不到 5 个额外指标的上限，故把上限调小来触发真实分支（保留分支的回归守卫）。
+    """
+    monkeypatch.setattr(registry_module, "MAX_EXTRA_METRICS", 2)
+
+    assert resolve_metrics(MetricCode.AI_CALLS, [MetricCode.TOTAL_COST, "total_cost"]) == [
+        MetricCode.AI_CALLS,
+        MetricCode.TOTAL_COST,
+    ]
+    with pytest.raises(AnalyticsError) as exc:
+        resolve_metrics(
+            MetricCode.AI_CALLS,
+            [MetricCode.TOTAL_COST, MetricCode.ERROR_COUNT, MetricCode.INPUT_TOKENS],
+        )
+    assert "额外指标最多 2 个" in str(exc.value)
+    assert "当前 3 个" in str(exc.value)
+
+
+def test_resolve_metrics_rejects_unknown_code() -> None:
+    with pytest.raises(AnalyticsError) as exc:
+        resolve_metrics(MetricCode.AI_CALLS, ["total_revenue"])
+    assert "不支持的指标" in str(exc.value)
 
 
 # ---- 时间范围解析 ----

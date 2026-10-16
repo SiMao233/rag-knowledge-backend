@@ -50,9 +50,11 @@ class ResultKind(StrEnum):
     否则按非结构化 artifact 忽略（并记 debug 日志）。
 
     `table`：二维表格（列定义 + 行数据），前端据此渲染表格 / 自行选图。
+    `series`：多指标 × 单维度（分类轴 + 每个指标一个系列），前端据此渲染多系列图 / 宽表。
     """
 
     TABLE = "table"
+    SERIES = "series"
 
 
 class SourceType(StrEnum):

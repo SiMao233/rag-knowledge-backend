@@ -31,6 +31,7 @@ from app.modules.ai.analytics import query as analytics_query
 from app.modules.ai.analytics.registry import (
     AnalyticsError,
     AppliedFilters,
+    ChartType,
     DimensionCode,
     MetricCode,
     SortOrder,
@@ -38,6 +39,7 @@ from app.modules.ai.analytics.registry import (
     TimeRangeCode,
     build_filters,
     catalog_text,
+    resolve_metrics,
     resolve_time_range,
 )
 from app.modules.ai.rag.grounding import NO_EVIDENCE_TOOL_TEXT
@@ -196,8 +198,10 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
         time_range: TimeRangeCode = TimeRangeCode.LAST_7D,
         start_date: str | None = None,
         end_date: str | None = None,
-        limit: int = analytics_query.DEFAULT_LIMIT,
+        limit: int | None = None,
         sort: SortOrder = SortOrder.DESC,
+        chart: ChartType | None = None,
+        metrics: list[MetricCode] | None = None,
         agent_name: str | None = None,
         model_code: str | None = None,
         organization_name: str | None = None,
@@ -210,14 +214,20 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
 
         指标 metric：ai_calls=模型调用次数、input_tokens=输入 Token、output_tokens=输出 Token、
         total_tokens=Token 总量、total_cost=调用成本（元）、error_count=失败调用次数。
+        metrics：**额外指标**（可选，最多 5 个），与 metric 一起构成多系列结果（主指标 metric 决定
+        排序与默认展示权重）。重复的指标会被忽略（与 metric 相同、或 metrics 内部重复都只算一次），
+        去重后超过 5 个会报错；只想要一个指标时不要传 metrics。
         维度 dimension：agent=按 Agent、model=按模型、organization=按组织、user=按用户、
         provider=按模型供应商、day=按业务自然日（day 固定取最近 N 个有数据的日期并按时间正序展示）。
         时间范围：time_range 预设（today / yesterday / last_7d / last_30d / this_month /
         last_month，默认 last_7d），或由 start_date / end_date 指定自然日区间
         （格式 YYYY-MM-DD，两端都含；提供后忽略 time_range）。
-        limit：返回分组数上限（默认 20，超过服务端上限会被夹紧）。
+        limit：返回分组数上限（不传则 day 维度 31、其它维度 20；超过服务端上限会被夹紧）。
         sort：排序方向 desc=按所选指标降序取最高的 N 组（默认，问「什么最多」用它）、
-        asc=按所选指标升序取最低的 N 组（问「什么最少」用它）；对 dimension=day 无效。
+        asc=按所选指标升序取最低的 N 组（问「什么最少」用它）；多指标时按主指标 metric 排；
+        对 dimension=day 无效（时间维度固定最近 N 个 + 时间正序）。
+        chart：**展示建议**（可选，bar=柱状图、line=折线图、pie=饼图），只随结果回给界面参考，
+        不影响取数；问趋势优先 line、比大小优先 bar、看占比用 pie（占比类图在行数被截断时会失真）。
         过滤条件（都可选，可同时给，多个条件之间是「并且」的关系；留空表示不过滤）：
         agent_name / model_code / organization_name / provider_code / username 按对应名称
         **包含**匹配（organization_name 匹配当前组织名）；status=success 只看成功、
@@ -230,6 +240,8 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
         started_at = time.perf_counter()
         user_id = tool_ctx.user_id if tool_ctx else None
         agent_id = tool_ctx.agent_id if tool_ctx else None
+        # 展示建议归一：正常路径已由 schema 校验成枚举，这里兼容直接调用原始协程时的裸字符串
+        chart_type = ChartType(chart) if chart is not None else None
         base_detail: dict = {
             "metric": str(metric),
             "dimension": str(dimension),
@@ -237,6 +249,8 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
             # 避免同名键互相覆盖导致预设值静默丢失
             "preset": str(time_range),
             "sort": str(sort),
+            # 展示建议：未给时为 null（审计里显式记录「这次没给建议」）
+            "chart": chart_type.value if chart_type is not None else None,
         }
 
         if not settings.analytics_enabled:
@@ -251,10 +265,13 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
 
         # 过滤条件在解析区间之前先归一：非法取值（超长 / 非白名单）走同一条「可读拒绝」路径
         applied = AppliedFilters(conditions=[], labels=[])
+        resolved: list[MetricCode] = []
         window = None
         scope: UUID | None = None
         result = None
         try:
+            # 指标列表先归一（去重 + 上限）：非法入参**在任何库操作之前**就拒绝
+            resolved = resolve_metrics(metric, metrics)
             # 注意：这里的 status / call_type 是**过滤入参**，与下面审计调用的 status= 无关
             applied = build_filters(
                 agent_name=agent_name,
@@ -275,7 +292,7 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
                 scope = await analytics_query.resolve_scope(db, user_id)
                 result = await analytics_query.run_group_query(
                     db,
-                    metric=metric,
+                    metrics=resolved,
                     dimension=dimension,
                     window=window,
                     scope_user_id=scope,
@@ -289,7 +306,12 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
             await _record_analytics_audit(
                 user_id=user_id,
                 agent_id=agent_id,
-                detail={**base_detail, "filters": applied.labels, "reason": str(exc)},
+                detail={
+                    **base_detail,
+                    "metrics": [code.value for code in resolved],
+                    "filters": applied.labels,
+                    "reason": str(exc),
+                },
                 status=0,
                 error_msg=str(exc),
             )
@@ -301,6 +323,7 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
             agent_id=agent_id,
             detail={
                 **base_detail,
+                "metrics": [code.value for code in result.metrics],
                 "filters": applied.labels,
                 "timeRange": window.label,
                 "start": window.start.isoformat(),
@@ -313,6 +336,6 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
             },
             status=1,
         )
-        return text, analytics_query.build_result_payload(result)
+        return text, analytics_query.build_result_payload(result, chart_type)
 
     return business_data_query

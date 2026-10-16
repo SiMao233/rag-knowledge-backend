@@ -26,8 +26,10 @@ from app.core.config import get_settings
 from app.modules.agent.management.schema import AgentConfig
 from app.modules.agent.management.service import _validate_tool_names
 from app.modules.ai.analytics import query as analytics_query
+from app.modules.ai.analytics import registry as registry_module
 from app.modules.ai.analytics.query import GroupResult, GroupRow
 from app.modules.ai.analytics.registry import (
+    ChartType,
     DimensionCode,
     MetricCode,
     SortOrder,
@@ -148,6 +150,8 @@ def test_tool_exposes_only_business_arguments() -> None:
         "end_date",
         "limit",
         "sort",
+        "metrics",
+        "chart",
         "agent_name",
         "model_code",
         "organization_name",
@@ -178,6 +182,12 @@ def test_metric_and_dimension_are_enumerated_in_wire_schema() -> None:
     assert _enum_of(properties["status"]) == [item.value for item in StatusFilter]
     assert _enum_of(properties["sort"]) == [item.value for item in SortOrder]
     assert _enum_of(properties["call_type"]) == [item.value for item in UsageCallType]
+    assert _enum_of(properties["chart"]) == [item.value for item in ChartType]
+    # 多指标是「指标枚举的数组」（可选）：剥掉 anyOf 后取 items.enum
+    metrics_prop = next(item for item in properties["metrics"]["anyOf"] if item.get("type") == "array")
+    assert metrics_prop["items"]["enum"] == [code.value for code in MetricCode]
+    # 行数默认值改为「不传即按维度取默认」，故 schema 默认是 null 而不是 20
+    assert properties["limit"]["default"] is None
     for name in ("agent_name", "model_code", "organization_name", "provider_code", "username"):
         assert "enum" not in json.dumps(properties[name])  # 名称类过滤是自由文本（包含匹配）
 
@@ -283,7 +293,7 @@ async def test_happy_path_renders_table_and_writes_audit(
         return None
 
     async def _fake_query(db: Any, **kwargs: Any) -> GroupResult:
-        assert kwargs["metric"] == MetricCode.TOTAL_TOKENS
+        assert kwargs["metrics"] == [MetricCode.TOTAL_TOKENS]
         assert kwargs["dimension"] == DimensionCode.MODEL
         assert kwargs["scope_user_id"] is None  # 全局范围透传给查询
         return GroupResult(
@@ -694,3 +704,150 @@ async def test_regular_user_scope_survives_filters_and_new_dimension(
     assert artifact["dimension"] == {"code": "provider", "label": "模型供应商"}
     assert audit_records[0]["detail"]["scope"] == "self"
     assert audit_records[0]["detail"]["filters"] == ["用户 包含「张三」"]
+
+
+# ---- 多指标与图形建议（阶段 5）----
+
+
+async def test_multi_metric_end_to_end_renders_wide_table_and_series_payload(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多指标：一句 SQL 出多列 → 文本宽表 + `series` 载荷 + 审计记录全部指标与图型建议。"""
+    # 行序与 SELECT 一致：[0]=分类轴名称，[1..]=各指标值（与 metrics 顺序相同）
+    fake_database.rows = [("2026-10-14", 300, "12.345600")]
+    _patch_global_scope(monkeypatch)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "total_tokens",
+            "metrics": ["total_cost"],
+            "dimension": "day",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+            "chart": "line",
+        },
+    )
+
+    assert "| 日期 | Token 总量（token） | 调用成本（元） |" in text
+    assert "| 2026-10-14 | 300 | 12.35 |" in text
+    assert set(artifact) == {
+        "kind",
+        "source",
+        "metric",
+        "dimension",
+        "query",
+        "columns",
+        "rows",
+        "rowCount",
+        "truncated",
+        "limit",
+        "chart",
+    }
+    assert artifact["kind"] == "series"
+    assert artifact["dimension"] == {"code": "day", "label": "日期", "dataType": "date"}
+    assert artifact["metric"]["code"] == "total_tokens"  # 主指标
+    assert [column["key"] for column in artifact["columns"]] == ["total_tokens", "total_cost"]
+    assert artifact["rows"] == [
+        {"name": "2026-10-14", "values": {"total_tokens": 300, "total_cost": "12.345600"}}
+    ]
+    assert artifact["query"]["orderBy"] == {"field": "name", "direction": "asc"}
+    assert artifact["chart"] == {"type": "line"}
+    assert audit_records[0]["status"] == 1
+    assert audit_records[0]["detail"]["metrics"] == ["total_tokens", "total_cost"]
+    assert audit_records[0]["detail"]["metric"] == "total_tokens"
+    assert audit_records[0]["detail"]["chart"] == "line"
+
+
+async def test_single_metric_payload_has_no_chart_key(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模型没给建议时：单指标载荷既没有 `chart` 键，也没有多余的形状变化。"""
+    fake_database.rows = [("deepseek-v4-flash", 1234567)]
+    _patch_global_scope(monkeypatch)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    _text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "total_tokens",
+            "dimension": "model",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+        },
+    )
+
+    assert artifact["kind"] == "table"
+    assert "chart" not in artifact
+    assert artifact["query"]["orderBy"] == {"field": "value", "direction": "desc"}
+    assert audit_records[0]["detail"]["chart"] is None
+    assert audit_records[0]["detail"]["metrics"] == ["total_tokens"]
+
+
+async def test_extra_metrics_over_cap_is_rejected_before_touching_db(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """额外指标超上限：可读拒绝 + 不执行任何 SQL（校验发生在开库之前）。"""
+    # 现有目录只有 5 个非主指标，够不到上限，故把上限调小来触发真实分支
+    monkeypatch.setattr(analytics_settings, "analytics_max_rows", 50)
+    monkeypatch.setattr(registry_module, "MAX_EXTRA_METRICS", 1)
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+
+    text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "ai_calls",
+            "metrics": ["total_tokens", "total_cost"],
+            "dimension": "model",
+        },
+    )
+
+    assert "额外指标最多 1 个" in text
+    assert "当前 2 个" in text
+    assert "可用指标" in text  # 拒绝原因附带可用取值，模型可改参数重试
+    assert artifact == {}
+    assert [session.statements for session in fake_database.sessions] == [[]]  # 只开了审计会话
+    assert [record["status"] for record in audit_records] == [0]
+
+
+async def test_duplicate_metrics_are_deduped_and_day_payload_uses_partial_limit(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重复指标只算一次；时间维度不传 limit 时默认 31（覆盖整月趋势）。"""
+    fake_database.rows = [("2026-10-14", 300)]
+    _patch_global_scope(monkeypatch)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    _text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "total_tokens",
+            "metrics": ["total_tokens", "total_tokens"],
+            "dimension": "day",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+        },
+    )
+
+    # 去重后只剩主指标 → 仍是单指标路径（table），不会因为传了 metrics 就变成 series
+    assert artifact["kind"] == "table"
+    assert artifact["limit"] == 31
+    assert audit_records[0]["detail"]["metrics"] == ["total_tokens"]
+
+
+def test_invalid_chart_value_fails_schema_validation() -> None:
+    """图型取值非法时走**既有参数校验机制**（Pydantic），既不静默降级也不影响别的参数。"""
+    from pydantic import ValidationError
+
+    tool = _business_tool()
+    schema = tool.args_schema
+
+    payload = {"metric": "ai_calls", "dimension": "agent", "chart": "scatter"}
+    with pytest.raises(ValidationError) as exc:
+        schema.model_validate(payload)
+    assert "chart" in str(exc.value)
+
+    # 合法取值（含省略）都能通过，且不会把其它参数一起判错
+    assert schema.model_validate({"metric": "ai_calls", "dimension": "agent"}).chart is None
+    assert schema.model_validate(payload | {"chart": "pie"}).chart is ChartType.PIE

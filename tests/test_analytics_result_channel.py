@@ -77,6 +77,59 @@ def _tool_step(done_payload: dict) -> dict:
     return next(step for step in done_payload["steps"] if step["kind"] == "tool")
 
 
+def _series_result(*, chart: str | None = None) -> dict:
+    """形状合法的 series 载荷（多指标 × 单维度；键名与工具产出 / 落库 / 读回完全一致）。"""
+    payload: dict[str, Any] = {
+        "kind": "series",
+        "source": "ai_usage",
+        "metric": {
+            "code": "total_tokens",
+            "label": "Token 总量",
+            "unit": "token",
+            "valueType": "int",
+            "precision": 0,
+        },
+        "dimension": {"code": "day", "label": "日期", "dataType": "date"},
+        "query": {
+            "timeRange": {
+                "label": "2026-10-08 ~ 2026-10-14（Asia/Shanghai）",
+                "startDay": "2026-10-08",
+                "endDay": "2026-10-14",
+            },
+            "filters": [],
+            "orderBy": {"field": "name", "direction": "asc"},
+        },
+        "columns": [
+            {
+                "key": "total_tokens",
+                "label": "Token 总量（token）",
+                "unit": "token",
+                "valueType": "int",
+                "precision": 0,
+            },
+            {
+                "key": "total_cost",
+                "label": "调用成本（元）",
+                "unit": "元",
+                "valueType": "decimal",
+                "precision": 2,
+            },
+        ],
+        "rows": [
+            {
+                "name": "2026-10-14",
+                "values": {"total_tokens": 300, "total_cost": "12.345600"},
+            }
+        ],
+        "rowCount": 1,
+        "truncated": False,
+        "limit": 31,
+    }
+    if chart is not None:
+        payload["chart"] = {"type": chart}
+    return payload
+
+
 def _artifact_bytes(artifact: dict) -> int:
     return len(json.dumps(artifact, ensure_ascii=False).encode("utf-8"))
 
@@ -95,6 +148,7 @@ def test_split_recognizes_registered_kind_only() -> None:
     payload = _table_result()
 
     assert split_tool_artifact(payload) == (None, payload)
+    assert split_tool_artifact(_series_result()) == (None, _series_result())
     assert split_tool_artifact({}) == (None, None)
     assert split_tool_artifact({"foo": "bar"}) == (None, None)
     assert split_tool_artifact({"kind": "chart"}) == (None, None)
@@ -299,6 +353,71 @@ async def test_failed_tool_has_no_result_anywhere(run_tool_stream) -> None:
     tool_done = events[2].data
     assert tool_done.result is None
     assert tool_done.output == "工具返回文本"  # 状态与摘要不变
+    assert _tool_step(events[-1].data.model_dump(by_alias=True))["result"] is None
+    assert next(step for step in saved[0] if step["name"] == TOOL_NAME)["result"] is None
+
+
+async def test_series_result_and_chart_flow_through_every_layer(run_tool_stream) -> None:
+    """`kind=series` + 顶层 `chart` 在四处**逐字一致**（含数值类型与全部字段）。"""
+    run, saved = run_tool_stream
+    payload = _series_result(chart="line")
+
+    events = await run(payload)
+
+    assert [event.type for event in events] == ["meta", "tool", "tool", "delta", "done"]
+    assert events[1].data.result is None  # running 帧恒无结果
+    assert events[2].data.result == payload
+
+    done_steps = _tool_step(events[-1].data.model_dump(by_alias=True))["result"]
+    stored = next(step for step in saved[0] if step["name"] == TOOL_NAME)["result"]
+    assert done_steps == payload
+    assert stored == payload
+
+    # 逐字段比对（不只看整体相等：数值类型 / 缺省键都要一致）
+    for snapshot in (events[2].data.result, done_steps, stored):
+        assert snapshot["kind"] == "series"
+        assert snapshot["chart"] == {"type": "line"}
+        assert snapshot["dimension"]["dataType"] == "date"
+        assert [column["key"] for column in snapshot["columns"]] == ["total_tokens", "total_cost"]
+        assert snapshot["rows"][0]["values"]["total_cost"] == "12.345600"  # 金额是字符串
+        assert isinstance(snapshot["rows"][0]["values"]["total_tokens"], int)
+        assert snapshot["rowCount"] == 1
+        assert snapshot["limit"] == 31
+
+
+async def test_series_result_without_chart_has_no_chart_key_anywhere(run_tool_stream) -> None:
+    """未给建议时**每一层都不存在 `chart` 键**（不得落成 `"chart": null`）。"""
+    run, saved = run_tool_stream
+    payload = _series_result()  # 无 chart
+    assert "chart" not in payload
+
+    events = await run(payload)
+
+    done_payload = events[-1].data.model_dump(by_alias=True)
+    stored = next(step for step in saved[0] if step["name"] == TOOL_NAME)
+    for rendered in (
+        json.dumps(events[2].data.model_dump(by_alias=True), ensure_ascii=False),
+        json.dumps(done_payload, ensure_ascii=False),
+        json.dumps(stored, ensure_ascii=False),
+    ):
+        assert "chart" not in rendered
+    assert _tool_step(done_payload)["result"] == payload
+
+
+async def test_oversized_series_result_is_dropped_without_breaking_the_stream(
+    run_tool_stream,
+) -> None:
+    """载荷超限时只丢结构化结果：文本、工具状态、事件顺序与落库步骤都不受影响。"""
+    run, saved = run_tool_stream
+    payload = _series_result()
+    payload["rows"][0]["values"]["blob"] = "x" * (RESULT_MAX_BYTES + 1)
+
+    events = await run(payload)
+
+    assert [event.type for event in events] == ["meta", "tool", "tool", "delta", "done"]
+    tool_done = events[2].data
+    assert tool_done.result is None
+    assert tool_done.output == "工具返回文本"
     assert _tool_step(events[-1].data.model_dump(by_alias=True))["result"] is None
     assert next(step for step in saved[0] if step["name"] == TOOL_NAME)["result"] is None
 

@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.dialects import mysql
 
 from app.core.config import get_settings
 from app.modules.ai.analytics import query as analytics_query
@@ -21,6 +22,7 @@ from app.modules.ai.analytics.query import (
     GroupResult,
     GroupRow,
     build_group_query,
+    build_result_payload,
     clamp_limit,
     format_value,
     render_result,
@@ -29,6 +31,7 @@ from app.modules.ai.analytics.query import (
 )
 from app.modules.ai.analytics.registry import (
     AnalyticsError,
+    ChartType,
     DimensionCode,
     MetricCode,
     SortOrder,
@@ -90,7 +93,7 @@ class RecordingSession:
 
 def test_query_only_selects_whitelisted_columns() -> None:
     stmt = build_group_query(
-        metric=MetricCode.TOTAL_TOKENS,
+        metrics=[MetricCode.TOTAL_TOKENS],
         dimension=DimensionCode.MODEL,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -106,7 +109,7 @@ def test_query_only_selects_whitelisted_columns() -> None:
 
 def test_order_by_selected_metric_desc() -> None:
     stmt = build_group_query(
-        metric=MetricCode.TOTAL_COST,
+        metrics=[MetricCode.TOTAL_COST],
         dimension=DimensionCode.AGENT,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -122,7 +125,7 @@ def test_order_by_selected_metric_desc() -> None:
 
 def test_day_dimension_orders_by_usage_date_desc() -> None:
     stmt = build_group_query(
-        metric=MetricCode.TOTAL_TOKENS,
+        metrics=[MetricCode.TOTAL_TOKENS],
         dimension=DimensionCode.DAY,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -135,7 +138,7 @@ def test_day_dimension_orders_by_usage_date_desc() -> None:
 
 def test_organization_dimension_outer_joins_organization_table() -> None:
     stmt = build_group_query(
-        metric=MetricCode.AI_CALLS,
+        metrics=[MetricCode.AI_CALLS],
         dimension=DimensionCode.ORGANIZATION,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -149,7 +152,7 @@ def test_organization_dimension_outer_joins_organization_table() -> None:
 
 def test_scope_filter_is_injected_only_when_not_global() -> None:
     scoped = build_group_query(
-        metric=MetricCode.AI_CALLS,
+        metrics=[MetricCode.AI_CALLS],
         dimension=DimensionCode.AGENT,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -157,7 +160,7 @@ def test_scope_filter_is_injected_only_when_not_global() -> None:
         limit=5,
     )
     global_stmt = build_group_query(
-        metric=MetricCode.AI_CALLS,
+        metrics=[MetricCode.AI_CALLS],
         dimension=DimensionCode.AGENT,
         start=WINDOW.start,
         end=WINDOW.end,
@@ -172,7 +175,7 @@ def test_unknown_dimension_is_rejected_before_touching_db() -> None:
     session = RecordingSession()
     with pytest.raises(AnalyticsError):
         build_group_query(
-            metric=MetricCode.AI_CALLS,
+            metrics=[MetricCode.AI_CALLS],
             dimension="department",
             start=WINDOW.start,
             end=WINDOW.end,
@@ -200,7 +203,7 @@ async def test_limit_is_clamped_into_statement_and_result(analytics_settings) ->
     session = RecordingSession(rows=[("甲方", 10)])
     result = await run_group_query(
         session,
-        metric=MetricCode.AI_CALLS,
+        metrics=[MetricCode.AI_CALLS],
         dimension=DimensionCode.AGENT,
         window=WINDOW,
         scope_user_id=None,
@@ -215,7 +218,7 @@ async def test_truncation_is_flagged_and_extra_row_is_dropped() -> None:
     session = RecordingSession(rows=[("A", 3), ("B", 2), ("C", 1)])
     result = await run_group_query(
         session,
-        metric=MetricCode.AI_CALLS,
+        metrics=[MetricCode.AI_CALLS],
         dimension=DimensionCode.AGENT,
         window=WINDOW,
         scope_user_id=None,
@@ -235,7 +238,7 @@ async def test_day_rows_are_reversed_to_chronological_order() -> None:
     )
     result = await run_group_query(
         session,
-        metric=MetricCode.TOTAL_TOKENS,
+        metrics=[MetricCode.TOTAL_TOKENS],
         dimension=DimensionCode.DAY,
         window=WINDOW,
         scope_user_id=None,
@@ -251,7 +254,7 @@ async def test_query_timeout_is_enforced(analytics_settings) -> None:
     with pytest.raises(TimeoutError):
         await run_group_query(
             session,
-            metric=MetricCode.AI_CALLS,
+            metrics=[MetricCode.AI_CALLS],
             dimension=DimensionCode.AGENT,
             window=WINDOW,
             scope_user_id=None,
@@ -342,7 +345,7 @@ def test_render_day_truncation_mentions_recent_days() -> None:
 def _base_query(**overrides: Any) -> Any:
     """构造语句的最小公共入参（默认非时间维度 + 无过滤），便于逐个覆盖被测维度。"""
     params: dict[str, Any] = {
-        "metric": MetricCode.TOTAL_TOKENS,
+        "metrics": [MetricCode.TOTAL_TOKENS],
         "dimension": DimensionCode.MODEL,
         "start": WINDOW.start,
         "end": WINDOW.end,
@@ -431,7 +434,7 @@ async def test_run_group_query_carries_filter_labels_and_effective_sort() -> Non
     applied = build_filters(username="张三")
     result = await run_group_query(
         session,
-        metric=MetricCode.TOTAL_TOKENS,
+        metrics=[MetricCode.TOTAL_TOKENS],
         dimension=DimensionCode.PROVIDER,
         window=WINDOW,
         scope_user_id=None,
@@ -446,7 +449,7 @@ async def test_run_group_query_carries_filter_labels_and_effective_sort() -> Non
 
     day = await run_group_query(
         session,
-        metric=MetricCode.TOTAL_TOKENS,
+        metrics=[MetricCode.TOTAL_TOKENS],
         dimension=DimensionCode.DAY,
         window=WINDOW,
         scope_user_id=None,
@@ -518,3 +521,278 @@ def test_render_empty_result_with_filters_suggests_widening() -> None:
         limit=20,
     )
     assert "过滤条件可能过窄" not in render_result(unfiltered)
+
+
+# ---- 多指标与图形建议（阶段 5）----
+
+# 改造前（阶段 4）单指标语句的**逐字**输出：bind 参数名由构造顺序决定，故可冻结。
+# 一旦有人改动语句结构（多 JOIN、多 SELECT、别名、排序表达式、参数顺序），这里立刻报错。
+FROZEN_SINGLE_METRIC_SQL = (
+    "SELECT ai_usage_record.model_code AS group_name, "
+    "coalesce(sum(ai_usage_record.total_tokens), :coalesce_1) AS metric_total_tokens \n"
+    "FROM ai_usage_record \n"
+    "WHERE ai_usage_record.create_time >= :create_time_1 AND "
+    "ai_usage_record.create_time < :create_time_2 "
+    "GROUP BY ai_usage_record.model_instance_id, ai_usage_record.model_code "
+    "ORDER BY metric_total_tokens DESC\n LIMIT :param_1"
+)
+# 同一语句在**实际执行的 MySQL 方言**下的渲染（占位符风格不同，结构必须一致）
+FROZEN_SINGLE_METRIC_SQL_MYSQL = (
+    "SELECT ai_usage_record.model_code AS group_name, "
+    "coalesce(sum(ai_usage_record.total_tokens), %s) AS metric_total_tokens \n"
+    "FROM ai_usage_record \n"
+    "WHERE ai_usage_record.create_time >= %s AND ai_usage_record.create_time < %s "
+    "GROUP BY ai_usage_record.model_instance_id, ai_usage_record.model_code "
+    "ORDER BY metric_total_tokens DESC \n LIMIT %s"
+)
+FROZEN_SINGLE_METRIC_DAY_SQL = (
+    "SELECT ai_usage_record.usage_date AS group_name, count(*) AS metric_ai_calls \n"
+    "FROM ai_usage_record \n"
+    "WHERE ai_usage_record.create_time >= :create_time_1 AND "
+    "ai_usage_record.create_time < :create_time_2 "
+    "GROUP BY ai_usage_record.usage_date, ai_usage_record.usage_date "
+    "ORDER BY ai_usage_record.usage_date DESC\n LIMIT :param_1"
+)
+
+
+def test_single_metric_sql_is_byte_identical_to_pre_multi_metric_output() -> None:
+    """兼容性回归：统一指标列表后，单指标语句必须与阶段 4 **逐字一致**（不是「大致一样」）。"""
+    plain = build_group_query(
+        metrics=[MetricCode.TOTAL_TOKENS],
+        dimension=DimensionCode.MODEL,
+        start=WINDOW.start,
+        end=WINDOW.end,
+        scope_user_id=None,
+        limit=20,
+    )
+    assert str(plain) == FROZEN_SINGLE_METRIC_SQL
+    # 语句生成器（默认方言）与真正执行的 MySQL 方言都要逐字一致：
+    # 前者防结构漂移，后者防「只在 MySQL 上变样」的方言差异被忽略
+    assert str(plain.compile(dialect=mysql.dialect())) == FROZEN_SINGLE_METRIC_SQL_MYSQL
+
+    day = build_group_query(
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.DAY,
+        start=WINDOW.start,
+        end=WINDOW.end,
+        scope_user_id=None,
+        limit=20,
+    )
+    assert str(day) == FROZEN_SINGLE_METRIC_DAY_SQL
+
+
+def test_multi_metric_query_selects_one_column_per_metric_and_orders_by_primary() -> None:
+    stmt = build_group_query(
+        metrics=[MetricCode.AI_CALLS, MetricCode.TOTAL_COST],
+        dimension=DimensionCode.MODEL,
+        start=WINDOW.start,
+        end=WINDOW.end,
+        scope_user_id=None,
+        limit=5,
+    )
+    sql = str(stmt)
+    assert "count(*) AS metric_ai_calls" in sql
+    assert "sum(ai_usage_record.total_cost)" in sql
+    assert "AS metric_total_cost" in sql
+    # 排序用主指标（第一个），不按合计
+    assert "ORDER BY metric_ai_calls DESC" in sql
+    assert stmt._limit == 6
+
+
+def test_empty_metric_list_is_rejected() -> None:
+    with pytest.raises(AnalyticsError) as exc:
+        build_group_query(
+            metrics=[],
+            dimension=DimensionCode.MODEL,
+            start=WINDOW.start,
+            end=WINDOW.end,
+            scope_user_id=None,
+            limit=5,
+        )
+    assert "至少需要一个指标" in str(exc.value)
+
+
+def test_default_limit_depends_on_dimension(analytics_settings) -> None:
+    """不传 limit 时：时间维度 31（覆盖近 30 天 / 自然月），其它维度仍是 20。"""
+    analytics_settings.analytics_max_rows = 50
+    assert clamp_limit(None) == analytics_query.DEFAULT_LIMIT  # 不传维度时保持旧行为
+    assert clamp_limit(None, dimension=DimensionCode.MODEL) == 20
+    assert clamp_limit(None, dimension=DimensionCode.DAY) == 31
+    assert clamp_limit(5, dimension=DimensionCode.DAY) == 5  # 显式传值不受维度默认影响
+    assert clamp_limit(999, dimension=DimensionCode.DAY) == 50
+    # 总上限小于维度默认值时仍夹到上限（默认值不能突破 ANALYTICS_MAX_ROWS）
+    analytics_settings.analytics_max_rows = 10
+    assert clamp_limit(None, dimension=DimensionCode.DAY) == 10
+
+
+async def test_day_dimension_default_limit_reaches_latest_n_before_reversing(
+    analytics_settings,
+) -> None:
+    """时间维度不传 limit 时取最近 31 个日期（语句层 `limit + 1` 多取一行判截断）。"""
+    analytics_settings.analytics_max_rows = 50
+    session = RecordingSession(rows=[("2026-10-14", 3)])
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.DAY,
+        window=WINDOW,
+        scope_user_id=None,
+    )
+    assert result.limit == 31
+    assert session.statements[0]._limit == 32
+    assert "ai_usage_record.usage_date DESC" in str(session.statements[0])
+
+
+async def test_multi_metric_rows_carry_every_metric_value() -> None:
+    """多指标结果：`values` 含全部指标（金额保字符串精度），`value` = 主指标值。"""
+    session = RecordingSession(rows=[("deepseek-v4-flash", 7, Decimal("12.345600"))])
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AI_CALLS, MetricCode.TOTAL_COST],
+        dimension=DimensionCode.MODEL,
+        window=WINDOW,
+        scope_user_id=None,
+        limit=5,
+    )
+    assert result.metrics == [MetricCode.AI_CALLS, MetricCode.TOTAL_COST]
+    assert result.extra_metrics == [MetricCode.TOTAL_COST]
+    row = result.rows[0]
+    assert row.value == 7
+    assert row.values == {"ai_calls": 7, "total_cost": "12.345600"}
+
+    assert session.statements[0]._limit == 6
+
+
+def test_render_multi_metric_table_lists_every_metric() -> None:
+    result = GroupResult(
+        metric=MetricCode.TOTAL_TOKENS,
+        extra_metrics=[MetricCode.INPUT_TOKENS],
+        dimension=DimensionCode.DAY,
+        window=WINDOW,
+        rows=[
+            GroupRow(
+                name="2026-10-14",
+                value=300,
+                values={"total_tokens": 300, "input_tokens": 120},
+            )
+        ],
+        limit=31,
+    )
+    text = render_result(result)
+    assert "| 日期 | Token 总量（token） | 输入 Token（token） |" in text
+    assert "| 2026-10-14 | 300 | 120 |" in text
+    assert "- 指标：Token 总量（total_tokens，单位：token）、输入 Token（input_tokens，单位：token）" in text
+    # 排序文案仍按主指标口径（时间维度固定正序）
+    assert "- 排序：按日期正序" in text
+
+
+def test_table_payload_is_unchanged_and_has_no_chart_or_data_type() -> None:
+    """单指标载荷逐字不变：没有 `chart` 键（不是 null），`dimension` 也没有 `dataType`。"""
+    result = GroupResult(
+        metric=MetricCode.TOTAL_TOKENS,
+        dimension=DimensionCode.MODEL,
+        window=WINDOW,
+        rows=[GroupRow(name="deepseek-v4-flash", value=1234567)],
+        limit=20,
+    )
+    payload = build_result_payload(result)
+    assert payload["kind"] == "table"
+    assert "chart" not in payload
+    assert payload["dimension"] == {"code": "model", "label": "模型"}
+    assert payload["columns"] == [
+        {"key": "name", "label": "模型"},
+        {"key": "value", "label": "Token 总量（token）", "unit": "token"},
+    ]
+    assert payload["rows"] == [{"name": "deepseek-v4-flash", "value": 1234567}]
+    assert payload["query"]["orderBy"] == {"field": "value", "direction": "desc"}
+
+
+def test_series_payload_shape() -> None:
+    result = GroupResult(
+        metric=MetricCode.TOTAL_TOKENS,
+        extra_metrics=[MetricCode.INPUT_TOKENS, MetricCode.TOTAL_COST],
+        dimension=DimensionCode.DAY,
+        window=WINDOW,
+        rows=[
+            GroupRow(
+                name="2026-10-14",
+                value=300,
+                values={
+                    "total_tokens": 300,
+                    "input_tokens": 120,
+                    "total_cost": "12.345600",
+                },
+            )
+        ],
+        limit=31,
+        truncated=True,
+    )
+    payload = build_result_payload(result)
+
+    assert payload["kind"] == "series"
+    assert "chart" not in payload
+    assert payload["dimension"] == {"code": "day", "label": "日期", "dataType": "date"}
+    assert payload["metric"]["code"] == "total_tokens"  # 主指标
+    assert [column["key"] for column in payload["columns"]] == [
+        "total_tokens",
+        "input_tokens",
+        "total_cost",
+    ]
+    assert payload["columns"][2] == {
+        "key": "total_cost",
+        "label": "调用成本（元）",
+        "unit": "元",
+        "valueType": "decimal",
+        "precision": 2,
+    }
+    assert payload["rows"] == [
+        {
+            "name": "2026-10-14",
+            "values": {"total_tokens": 300, "input_tokens": 120, "total_cost": "12.345600"},
+        }
+    ]
+    assert payload["rowCount"] == 1
+    assert payload["truncated"] is True
+    assert payload["limit"] == 31
+    # 时间维度：field 仍是分类轴名（多指标不改变时间维度的排序语义）
+    assert payload["query"]["orderBy"] == {"field": "name", "direction": "asc"}
+
+
+def test_series_payload_category_axis_and_primary_metric_order() -> None:
+    result = GroupResult(
+        metric=MetricCode.AI_CALLS,
+        extra_metrics=[MetricCode.ERROR_COUNT],
+        dimension=DimensionCode.MODEL,
+        window=WINDOW,
+        rows=[GroupRow(name="qwen3-max", value=9, values={"ai_calls": 9, "error_count": 2})],
+        limit=20,
+        sort=SortOrder.ASC,
+    )
+    payload = build_result_payload(result)
+    assert payload["dimension"]["dataType"] == "category"
+    # `orderBy.field` 与 columns[].key 同命名空间：多指标时 = 主指标码
+    assert payload["query"]["orderBy"] == {"field": "ai_calls", "direction": "asc"}
+    assert payload["columns"][0]["key"] == "ai_calls"
+
+
+def test_chart_key_only_appears_when_suggested() -> None:
+    table = GroupResult(
+        metric=MetricCode.AI_CALLS,
+        dimension=DimensionCode.AGENT,
+        window=WINDOW,
+        rows=[GroupRow(name="客服助手", value=3)],
+        limit=20,
+    )
+    series = GroupResult(
+        metric=MetricCode.AI_CALLS,
+        extra_metrics=[MetricCode.ERROR_COUNT],
+        dimension=DimensionCode.AGENT,
+        window=WINDOW,
+        rows=[GroupRow(name="客服助手", value=3, values={"ai_calls": 3, "error_count": 1})],
+        limit=20,
+    )
+
+    assert build_result_payload(table, ChartType.PIE)["chart"] == {"type": "pie"}
+    assert build_result_payload(series, ChartType.LINE)["chart"] == {"type": "line"}
+    assert "chart" not in build_result_payload(table)
+    assert "chart" not in build_result_payload(series)

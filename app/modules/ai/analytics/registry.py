@@ -16,12 +16,15 @@
 过滤口径：**扁平白名单字段**（`FILTER_SPECS`）——名称类按快照列「包含」匹配（`autoescape` 转义），
 枚举类（状态 / 调用类型）按白名单精确匹配；条件之间一律 AND。过滤只缩小可见数据，不改变数据范围。
 
+多指标口径：`metric` 是**主指标**（决定排序与默认展示权重），`metrics` 是**额外指标**
+（去重后最多 `MAX_EXTRA_METRICS` 个）——两者由 `resolve_metrics` 归一为「主指标在前」的唯一列表。
+
 时间范围：预设一律按**业务时区**（`settings.usage_timezone`）解析为精确的本地日边界，
 再转成 UTC 半开区间 `[start, end)` —— 这样首尾日不会只覆盖半天（`usage.utils.normalize_range`
 用的是「now 往前推 N×24h」的滚动窗口，两者口径不同，故本模块自带解析函数）。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
@@ -119,6 +122,35 @@ class SortOrder(StrEnum):
     ASC = "asc"
 
 
+class ChartType(StrEnum):
+    """模型**建议**的图形类型（写进 `result.chart.type`）。
+
+    只是展示建议：后端不做兼容性校验（`pie` 配多系列等由前端降级），也不参与任何取数逻辑。
+    """
+
+    BAR = "bar"
+    LINE = "line"
+    PIE = "pie"
+
+
+class DataType(StrEnum):
+    """分类轴的数据类型（`series` 载荷的 `dimension.dataType`，供前端选轴 / 选图）。"""
+
+    DATE = "date"
+    CATEGORY = "category"
+
+
+# 额外指标上限（不含主指标）：1 + 5 = 最多 6 个指标，够画堆叠柱 / 多折线，也不会把载荷撑爆
+MAX_EXTRA_METRICS = 5
+
+# 图形建议的中文名（`catalog_text` 用，让模型知道能填什么）
+_CHART_LABELS: dict[ChartType, str] = {
+    ChartType.BAR: "柱状图",
+    ChartType.LINE: "折线图",
+    ChartType.PIE: "饼图",
+}
+
+
 # 过滤值长度上限：名称快照列最长 255，但过长的过滤值只会拖慢 LIKE 且没有意义
 # （截断比拒绝更危险：模型会以为过滤生效了，实际查的是另一个字符串）
 FILTER_VALUE_MAX_LEN = 64
@@ -164,6 +196,8 @@ class DimensionSpec:
     join_organization: bool = False
     # 时间维度：按时间**倒序**取最近 N 个（其余维度按指标降序）
     chronological: bool = False
+    # 分类轴的数据类型（与 `chronological` 必须一致：时间维度 = date，其余 = category）
+    data_type: DataType = DataType.CATEGORY
 
 
 @dataclass(frozen=True)
@@ -285,6 +319,7 @@ DIMENSIONS: dict[DimensionCode, DimensionSpec] = {
         key=lambda: AiUsageRecord.usage_date,
         name=lambda: AiUsageRecord.usage_date,
         chronological=True,
+        data_type=DataType.DATE,
     ),
 }
 
@@ -422,6 +457,33 @@ def dimension_spec(code: DimensionCode | str) -> DimensionSpec:
     return DIMENSIONS[key]
 
 
+def resolve_metrics(
+    metric: MetricCode | str,
+    metrics: Sequence[MetricCode | str] | None = None,
+) -> list[MetricCode]:
+    """把「主指标 + 额外指标」归一成**有序、去重、受上限约束**的指标列表。
+
+    约定（与工具 docstring 逐字对齐，模型据此理解入参含义）：
+    - 主指标 `metric` 恒在首位（排序依据），额外指标 `metrics` 按**首次出现顺序**排列；
+    - 与主指标重复、或额外指标之间重复的项**去重忽略**（模型重复列一次不算错误）；
+    - 额外指标最多 `MAX_EXTRA_METRICS` 个（即最多 1 + 5 = 6 个指标），超限抛 `AnalyticsError`；
+    - 非白名单指标码抛 `AnalyticsError`（可读原因里给出可用取值）；
+    - 校验是**纯函数**：调用方必须在开库 / 执行查询之前调用，保证非法入参不触库。
+    """
+    ordered = [metric_spec(metric).code]
+    for item in metrics or ():
+        code = metric_spec(item).code
+        if code not in ordered:
+            ordered.append(code)
+    extra = len(ordered) - 1
+    if extra > MAX_EXTRA_METRICS:
+        listed = "、".join(code.value for code in ordered[1:])
+        raise AnalyticsError(
+            f"额外指标最多 {MAX_EXTRA_METRICS} 个（不含主指标），当前 {extra} 个：{listed}"
+        )
+    return ordered
+
+
 def _normalize_filter_value(spec: FilterSpec, value: Any) -> str | None:
     """归一单个过滤值：空白 → `None`（按未提供处理），否则做白名单 / 长度校验。"""
     if value is None:
@@ -483,11 +545,15 @@ def build_filters(
 
 
 def catalog_text() -> str:
-    """指标与维度的可读清单（用于拒绝原因，让模型知道可以改用什么）。"""
+    """指标 / 维度 / 过滤字段 / 图形的可读清单（用于拒绝原因，让模型知道可以改用什么）。"""
     metrics = "、".join(f"{item.value}={spec.label}" for item, spec in METRICS.items())
     dimensions = "、".join(f"{item.value}={spec.label}" for item, spec in DIMENSIONS.items())
     filters = "、".join(f"{item.value}={spec.label}" for item, spec in FILTER_SPECS.items())
-    return f"可用指标：{metrics}；可用维度：{dimensions}；可用过滤字段：{filters}"
+    charts = "、".join(f"{item.value}={_CHART_LABELS[item]}" for item in ChartType)
+    return (
+        f"可用指标：{metrics}；可用维度：{dimensions}；"
+        f"可用过滤字段：{filters}；可用图形：{charts}"
+    )
 
 
 def business_tz() -> ZoneInfo:
