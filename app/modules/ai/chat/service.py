@@ -72,6 +72,7 @@ from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve
 from app.modules.ai.reasoning import ReasoningChatOpenAI
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
 from app.modules.ai.tooling.registry import tool_capability
+from app.modules.ai.tooling.runtime import ToolContext, build_agent_middleware
 from app.modules.ai.tools import build_tools
 
 
@@ -112,7 +113,8 @@ class AiChatService:
         # 引用编号计数器：与流式路径口径一致（预检索与检索工具共用）
         cited: dict[str, int] = {"n": 0}
         # 工具模式：config.tools 配置了工具时走 LangChain 智能体（模型自主决定调工具）
-        tools = build_tools(config, cited)
+        # 身份经闭包注入工具（数据查询工具据此强制数据范围；其余工具忽略该参数）
+        tools = build_tools(config, cited, ToolContext(user_id=user_id, agent_id=agent_id))
         settings = get_settings()
         reasoning = ""
         steps: list[dict] = []
@@ -162,6 +164,8 @@ class AiChatService:
                         # 预检索在 LLM 调用之前，推理必为空
                         "reasoning_offset": 0,
                         "sources": build_sources(hits, start) or None,
+                        # 与流式路径同形状：无结构化结果的步骤也要显式带该键（落库快照一致）
+                        "result": None,
                     }
                 )
 
@@ -181,6 +185,8 @@ class AiChatService:
                         grounding=grounding,
                         no_evidence_note=no_evidence_note,
                     ),
+                    # 仅当启用数据查询工具时才有中间件（否则空列表，行为与改造前一致）
+                    middleware=build_agent_middleware(config),
                 )
                 msgs = build_messages("", "", history, user_input)
                 result = await agent_graph.ainvoke({"messages": msgs})

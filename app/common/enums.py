@@ -97,7 +97,16 @@ AGENT_TYPE_CAPABILITIES: dict[AgentType, list[CapabilityCode]] = {
         CapabilityCode.KNOWLEDGE_RETRIEVAL,
         CapabilityCode.DATA_ANALYSIS,
         CapabilityCode.VISUALIZATION,
+        CapabilityCode.BUSINESS_QUERY,
     ],
+}
+
+# Agent 类型展示名（与上面的默认能力集同处一个模块，构成「类型」元数据的唯一真相源）：
+# 供只读元数据接口 `GET /agent/management/agent-types` 与前端下拉文案使用，
+# 避免前端再硬编码一份「类型 → 中文名」而漂移（新增类型只需在此补一行 + 默认能力集）。
+AGENT_TYPE_LABELS: dict[AgentType, str] = {
+    AgentType.GENERAL: "通用",
+    AgentType.DATA_ANALYSIS: "数据分析",
 }
 
 

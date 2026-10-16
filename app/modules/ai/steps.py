@@ -41,6 +41,20 @@ class StepKind(StrEnum):
     TOOL = "tool"
 
 
+class ResultKind(StrEnum):
+    """工具结构化结果（`result.kind`）的**已登记类型**（单一真相源）。
+
+    为什么需要登记：工具把结构化数据放进 `ToolMessage.artifact`，而 artifact 是任意对象
+    （知识库检索放的是 `sources` 列表）。为避免把**普通字典**误判成结构化结果，
+    只有 `kind` 命中本枚举的 dict 才会被识别为 `result`；新增类型必须在此登记，
+    否则按非结构化 artifact 忽略（并记 debug 日志）。
+
+    `table`：二维表格（列定义 + 行数据），前端据此渲染表格 / 自行选图。
+    """
+
+    TABLE = "table"
+
+
 class SourceType(StrEnum):
     """来源类型：当前仅知识库检索；`WEB` 为后续联网搜索预留。"""
 
@@ -121,6 +135,14 @@ class AiStepOut(ApiOutModel):
             "无命中、非检索类工具或第二期及更早的历史数据为 null"
         ),
     )
+    result: dict | None = Field(
+        default=None,
+        description=(
+            "工具的结构化结果（旁路，不进模型上下文）：`kind` 区分类型，当前仅 `table`。"
+            "键名在落库、SSE 事件与历史读回三处完全一致（camelCase，原样透传）；"
+            "非结构化工具与老数据为 null。"
+        ),
+    )
 
     # ---- thinking 专用 ----
     start: int | None = Field(default=None, description="思考片段在 reasoning 中的起始下标")
@@ -183,6 +205,8 @@ def build_timeline(steps: list[dict] | None, reasoning: str | None) -> list[dict
             "reasoning_offset": offset,
             # 来源是落库快照，原样透传（第二期及更早的数据没有该键 → None）
             "sources": step.get("sources"),
+            # 结构化结果同样是落库快照，原样透传（无 result 的工具 / 老数据 → None）
+            "result": step.get("result"),
         }
         actions.append((offset, payload))
 

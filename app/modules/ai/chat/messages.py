@@ -19,6 +19,7 @@
   与流式路径「该步被触发时已产出的推理字符数」同口径。
 """
 
+import json
 from typing import Any
 
 from langchain_core.messages import (
@@ -28,8 +29,9 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from loguru import logger
 
-from app.modules.ai.steps import StepKind
+from app.modules.ai.steps import ResultKind, StepKind
 from app.modules.ai.tooling.registry import tool_capability
 
 # 注入「参考资料」的提示词模板（纯 RAG 模式单独挂 SystemMessage；工具模式拼进 system_prompt）
@@ -71,6 +73,56 @@ NO_EVIDENCE_PROMPT = (
 
 # tool 事件结果摘要最大长度（避免把整篇资料推给前端）
 TOOL_OUTPUT_LIMIT = 500
+
+# 工具结构化结果（result）的尺寸上限（UTF-8 字节）：
+# 超限时只丢弃 result（保留文本与工具状态），避免 SSE 帧与 ai_message.steps（JSON 列）被撑大。
+RESULT_MAX_BYTES = 64 * 1024
+
+# 已登记的结构化结果类型（新增类型必须先在 `ResultKind` 登记）
+RESULT_KINDS: frozenset[str] = frozenset(kind.value for kind in ResultKind)
+
+
+def split_tool_artifact(artifact: Any) -> tuple[list[dict] | None, dict | None]:
+    """把 `ToolMessage.artifact` 拆成 `(sources, result)`（纯函数，两条对话路径共用）。
+
+    规则（**不得放宽**，否则会把普通字典误判成结构化结果）：
+    - `list` → `sources`：知识库检索的既有语义，**行为与改造前逐字不变**（含空列表）；
+    - `dict` 且 `kind` 命中 `RESULT_KINDS` → `result`（结构化旁路，不进模型上下文）；
+    - 其它（无 `kind`、`kind` 未登记、空 dict、`None`）→ `(None, None)`。
+
+    守卫（只丢 `result`，绝不改文本 / 工具状态 / 事件时序）：
+    - `result` 必须**可 JSON 序列化**：SSE 出口走 `model_dump()`（python 模式）后由 SSE 编码器
+      序列化、落库出口走 stdlib `json`，混入 `Decimal` / `date` 会在两处直接抛错，故提前丢弃；
+    - UTF-8 字节数不得超过 `RESULT_MAX_BYTES`。
+    丢弃时记诊断日志，且**只记 kind / 字节数 / 异常类型**，不记业务数据内容。
+    """
+    if isinstance(artifact, list):
+        return artifact, None
+    if not isinstance(artifact, dict):
+        return None, None
+
+    kind = artifact.get("kind")
+    if not isinstance(kind, str) or kind not in RESULT_KINDS:
+        if artifact:
+            logger.debug("忽略未登记 kind 的工具 artifact kind={}", kind)
+        return None, None
+
+    try:
+        encoded = json.dumps(artifact, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "丢弃工具 result：无法 JSON 序列化 kind={} err={}", kind, type(exc).__name__
+        )
+        return None, None
+    if len(encoded) > RESULT_MAX_BYTES:
+        logger.warning(
+            "丢弃工具 result：超过上限 kind={} bytes={} limit={}",
+            kind,
+            len(encoded),
+            RESULT_MAX_BYTES,
+        )
+        return None, None
+    return None, artifact
 
 
 def system_prompt_of(config: dict) -> str:
@@ -199,8 +251,9 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
     非流式拿不到单步耗时，`cost_ms` 一律为 None；无动作时返回空列表。
     锚点按消息顺序累加：`AIMessage` 的 reasoning 先于其后的 `ToolMessage`，
     与流式路径「offset = 该步被触发时已产出的推理字符数」口径一致。
-    来源从 `ToolMessage.artifact` 取（knowledge_retrieval 用 content_and_artifact），
-    非检索类工具（如 web_search）是纯文本返回，artifact 为 None。
+    artifact 统一走 `split_tool_artifact()`：list → `sources`（knowledge_retrieval 用
+    content_and_artifact 放来源列表），已登记 kind 的 dict → `result`（工具结构化结果，
+    如 business_data_query 的表格），非结构化工具（如 web_search）是纯文本返回，artifact 为 None。
     `capability` 由工具注册表反查（`tool_capability`），与流式路径 `StepCollector` 同源，
     保证两条路径的 steps 字段完全一致；未注册的工具名返回 None。
     """
@@ -212,6 +265,7 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
             continue
         if not isinstance(msg, ToolMessage):
             continue
+        sources, result = split_tool_artifact(msg.artifact)
         steps.append(
             {
                 "step_id": msg.tool_call_id or msg.name or "tool",
@@ -222,7 +276,8 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
                 "output": chunk_text(msg)[:TOOL_OUTPUT_LIMIT],
                 "cost_ms": None,
                 "reasoning_offset": reasoning_len,
-                "sources": msg.artifact if isinstance(msg.artifact, list) else None,
+                "sources": sources,
+                "result": result,
             }
         )
     return steps

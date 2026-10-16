@@ -30,7 +30,18 @@ from app.modules.ai.tooling.registry import tool_capability
 # ---- 协议常量（硬编码锚点）----
 
 EVENT_NAMES = {"meta", "delta", "reasoning", "tool", "error", "done"}
-TOOL_KEYS = {"seq", "stepId", "kind", "name", "capability", "status", "output", "costMs", "sources"}
+TOOL_KEYS = {
+    "seq",
+    "stepId",
+    "kind",
+    "name",
+    "capability",
+    "status",
+    "output",
+    "costMs",
+    "sources",
+    "result",
+}
 STEP_KEYS = {
     "stepId",
     "kind",
@@ -41,6 +52,7 @@ STEP_KEYS = {
     "costMs",
     "reasoningOffset",
     "sources",
+    "result",
     "start",
     "end",
 }
@@ -68,6 +80,7 @@ STORED_ACTION_KEYS = {
     "cost_ms",
     "reasoning_offset",
     "sources",
+    "result",
 }
 
 SOURCES = [{"index": 1, "document_name": "员工手册.txt", "content": "片段正文"}]

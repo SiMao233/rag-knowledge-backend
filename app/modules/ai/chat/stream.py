@@ -40,6 +40,7 @@ from app.modules.ai.chat.messages import (
     chunk_reasoning,
     chunk_text,
     compose_system_prompt,
+    split_tool_artifact,
     system_prompt_of,
 )
 from app.modules.ai.chat.runtime import (
@@ -77,6 +78,7 @@ from app.modules.ai.rag.query import apply_query_rewrite
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
 from app.modules.ai.tooling.registry import tool_capability
+from app.modules.ai.tooling.runtime import ToolContext, build_agent_middleware
 from app.modules.ai.tools import build_tools
 
 # ---- 旁路能力：独立短会话落库（不得影响流式结果）----
@@ -250,6 +252,8 @@ async def _stream_tool_mode(
             grounding=grounding,
             no_evidence_note=no_evidence_note,
         ),
+        # 仅当启用数据查询工具时才有中间件（否则空列表，行为与改造前一致）
+        middleware=build_agent_middleware(ctx.config),
     )
     messages = build_messages("", "", ctx.history, ctx.user_input)
     started_tools: set[str] = set()
@@ -261,6 +265,8 @@ async def _stream_tool_mode(
         if isinstance(chunk, ToolMessage):
             step_id = chunk.tool_call_id or chunk.name or "tool"
             capability = tool_capability(chunk.name)
+            # artifact 统一解析：list → sources（知识库检索）；已登记 kind 的 dict → result（结构化旁路）
+            sources, result = split_tool_artifact(chunk.artifact)
             yield StreamEvent(
                 "tool",
                 AiStreamToolOut(
@@ -269,9 +275,9 @@ async def _stream_tool_mode(
                         chunk.name or "tool",
                         StepKind.TOOL.value,
                         chunk_text(chunk)[:TOOL_OUTPUT_LIMIT],
-                        # 知识库检索工具的结构化来源放在 artifact（不进模型上下文）
-                        chunk.artifact if isinstance(chunk.artifact, list) else None,
+                        sources,
                         capability=capability,
+                        result=result,
                     )
                 ),
             )
@@ -345,7 +351,10 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     grounding = grounding_prompt_enabled(ctx.config)
     # 引用编号计数器：预检索与模型主动调用的检索工具共用，保证 [n] 在单次请求内全局唯一
     cited: dict[str, int] = {"n": 0}
-    tools = build_tools(ctx.config, cited)
+    # 身份经闭包注入工具（数据查询工具据此强制数据范围；其余工具忽略该参数）
+    tools = build_tools(
+        ctx.config, cited, ToolContext(user_id=ctx.user_id, agent_id=ctx.agent_id)
+    )
     timer = TokenTimer(started_at=ctx.started_at)
     collector = StepCollector()
     seq = 0

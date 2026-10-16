@@ -60,6 +60,7 @@ def test_agent_type_default_capabilities() -> None:
         CapabilityCode.KNOWLEDGE_RETRIEVAL,
         CapabilityCode.DATA_ANALYSIS,
         CapabilityCode.VISUALIZATION,
+        CapabilityCode.BUSINESS_QUERY,
     ]
 
 
@@ -148,6 +149,7 @@ async def test_tool_options_with_authenticated_user() -> None:
     assert {item["capability"] for item in body["data"]} == {
         "knowledge_retrieval",
         "web_search",
+        "business_query",
     }
 
 

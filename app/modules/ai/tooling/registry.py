@@ -17,6 +17,7 @@ from app.common.enums import CapabilityCode
 
 KNOWLEDGE_RETRIEVAL_TOOL = "knowledge_retrieval"
 WEB_SEARCH_TOOL = "web_search"
+BUSINESS_DATA_QUERY_TOOL = "business_data_query"
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,11 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         capability=CapabilityCode.WEB_SEARCH,
         description="联网搜索最新信息（尚未实现，当前为占位）。",
         available=False,
+    ),
+    BUSINESS_DATA_QUERY_TOOL: ToolSpec(
+        name=BUSINESS_DATA_QUERY_TOOL,
+        capability=CapabilityCode.BUSINESS_QUERY,
+        description="按指标与维度查询平台运营数据（当前为 AI 用量：调用次数 / Token / 成本 / 失败次数）。",
     ),
 }
 

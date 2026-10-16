@@ -120,6 +120,13 @@ class AiStreamToolOut(AiStreamEventOut):
             "index 与正文角标 [n] 对应）"
         ),
     )
+    result: dict | None = Field(
+        default=None,
+        description=(
+            "工具的结构化结果（仅 status=done 时有值；running 帧恒为 null，此时结果尚未产生）。"
+            "`kind` 区分类型，当前仅 `table`；键名与 done.steps、历史消息三处完全一致（camelCase 原样透传）"
+        ),
+    )
 
 
 class AiStreamErrorOut(AiStreamEventOut):

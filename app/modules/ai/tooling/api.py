@@ -26,8 +26,8 @@ router = APIRouter(prefix="/tools", tags=["AI能力"], dependencies=[Depends(get
 async def list_tool_options() -> ApiResponse[list[AiToolOption]]:
     """列出所有已注册工具（含尚未实现的占位工具，用 `available=false` 标注）。
 
-    2026-09-28 备注：当前只有 2 个内置工具（`knowledge_retrieval` / `web_search`），
-    其中 `web_search` 是占位实现。工具本身是**代码注册表**而非数据库实体，
+    2026-10-14 备注：当前有 3 个内置工具（`knowledge_retrieval` / `web_search` /
+    `business_data_query`），其中 `web_search` 是占位实现。工具本身是**代码注册表**而非数据库实体，
     因为工具名必须是 Python 函数名、入参 Schema 由 docstring + type hint 生成。
     """
     return success(

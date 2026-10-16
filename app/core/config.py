@@ -213,6 +213,19 @@ class Settings(BaseSettings):
     # 拒答文案（面向用户，前端直接展示）；措辞与提示词里的拒答要求保持一致
     rag_abstain_message: str = "根据当前知识库，我无法确认这个问题。"
 
+    # ---- 业务数据分析（business_data_query 工具；阶段 1 只覆盖平台自有运营数据）----
+    # 总开关（kill-switch）。关闭时工具**仍然存在**，但被调用时直接返回「未启用」文案：
+    # 不静默消失（静默会让模型以为可以查，转而编造数字），也不影响其它工具与对话主流程。
+    analytics_enabled: bool = True
+    # 单次数据查询超时（秒）：超时抛 TimeoutError，由工具异常中间件转成可读文案
+    analytics_timeout_s: float = 10.0
+    # 单次返回的分组数上限（模型请求的 limit 会被夹紧到该值，不报错）
+    analytics_max_rows: int = 50
+    # 查询时间跨度上限（天）：与 usage 的 MAX_RANGE_DAYS 口径一致，防止全表扫描
+    analytics_max_range_days: int = 366
+    # 单轮对话内 business_data_query 的调用次数上限（防模型反复查数据烧 token）
+    analytics_max_tool_calls: int = 3
+
     # ---- 用量统计 ----
     # 业务时区：用于把 UTC 时间切成"自然日"（usage_date）后按天聚合；
     # 仅用量统计模块读取，与 app_timezone（仅供容器 TZ）相互独立。

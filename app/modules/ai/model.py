@@ -56,7 +56,9 @@ class AiMessage(TimestampMixin, Base):
     # 模型推理内容（思维链，推理型模型才有；可空）
     reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 工具 / 检索步骤（历史回看用；无步骤时为 NULL）
-    # 每项：{step_id, kind(retrieval|tool), name, status, output, cost_ms}（snake_case 存库，出参转驼峰）
+    # 每项（snake_case 存库，出参转驼峰）：
+    # {step_id, kind(retrieval|tool), name, capability, status, output, cost_ms, reasoning_offset,
+    #  sources(检索来源快照), result(工具结构化结果快照，如 kind=table)}
     steps: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     # 思考耗时（毫秒）：首个 reasoning → 首个正文；无推理内容时为 NULL
     thinking_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)

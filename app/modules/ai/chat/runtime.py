@@ -130,6 +130,8 @@ class StepCollector:
             "status": "running",
             "output": None,
             "cost_ms": None,
+            # running 帧拿不到结构化结果（结果只有工具执行完才产生）→ 恒为 None
+            "result": None,
         }
 
     def finish(
@@ -140,11 +142,14 @@ class StepCollector:
         output: str | None = None,
         sources: list[dict] | None = None,
         capability: CapabilityCode | None = None,
+        result: dict | None = None,
     ) -> dict:
         """登记完成：返回 done 事件载荷，并把带锚点的记录追加进 `self.steps` 供落库。
 
         `sources` 是知识库检索的结构化来源；两个 dict **都**带该键
         （`AiStreamToolOut` 已声明 `sources` 字段，因此展开不会报多键）。
+        `result` 是工具结构化结果（旁路，不进模型上下文），同样两个 dict 都带；
+        仅 `status=done` 有值，且落库与 SSE 载荷**同一份**（键名不做转换）。
         """
         started = self._started.pop(step_id, None)
         cost_ms = (
@@ -161,6 +166,7 @@ class StepCollector:
                 "cost_ms": cost_ms,
                 "reasoning_offset": started[1] if started is not None else 0,
                 "sources": sources,
+                "result": result,
             }
         )
         return {
@@ -172,6 +178,7 @@ class StepCollector:
             "output": output,
             "cost_ms": cost_ms,
             "sources": sources,
+            "result": result,
         }
 
     def dump(self) -> list[dict] | None:
