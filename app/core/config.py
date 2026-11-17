@@ -6,7 +6,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -234,6 +234,16 @@ class Settings(BaseSettings):
 
     # ---- 日志 ----
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _reject_default_secrets_in_production(self) -> "Settings":
+        """生产环境禁止使用仓库里公开的默认凭据。"""
+        if self.app_env == "production":
+            if not self.jwt_secret_key or self.jwt_secret_key == "change-me-in-production":
+                raise ValueError("生产环境必须设置 JWT_SECRET_KEY")
+            if not self.app_admin_password or self.app_admin_password == "Admin@123456":
+                raise ValueError("生产环境必须设置 APP_ADMIN_PASSWORD")
+        return self
 
     @property
     def database_url(self) -> str:
