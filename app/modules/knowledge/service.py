@@ -18,9 +18,9 @@ from app.common.pagination import PageParams, PageResult
 from app.core.config import get_settings
 from app.core.exceptions import BizError, NotFoundError, ValidateError
 from app.modules.agent.model.repository import ModelInstanceRepository
-from app.modules.file.service import FileService
+from app.modules.file.service import FileService, extract_ext
 from app.modules.knowledge.model import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
-from app.modules.knowledge.parser import ChunkDraft
+from app.modules.knowledge.parser import SUPPORTED_EXTS, ChunkDraft
 from app.modules.knowledge.repository import (
     ChunkRepository,
     DocumentRepository,
@@ -131,6 +131,10 @@ class KnowledgeService:
             raise NotFoundError("知识库不存在")
         if kb.status != 1:
             raise BizError("知识库已禁用，无法上传文档")
+        ext = extract_ext(file.filename)
+        if ext not in SUPPORTED_EXTS:
+            supported = ", ".join(sorted(SUPPORTED_EXTS))
+            raise ValidateError(f"不支持的文件类型: {ext or '未知'}（仅支持 {supported}）")
         # 复用通用文件上传（biz_type=knowledge_doc）
         file_out = await FileService(self.db).upload(file, uploader_id, FileBizType.KNOWLEDGE_DOC)
         doc = KnowledgeDocument(
@@ -395,14 +399,17 @@ async def process_document_task(document_id: str) -> dict:
             if content.data is not None:
                 data = content.data
             elif content.path is not None:
-                data = content.path.read_bytes()
+                # 文件读取是阻塞 IO，放到线程池，避免一个文档卡住整个 worker 事件循环
+                data = await anyio.to_thread.run_sync(content.path.read_bytes)
             else:
                 raise BizError("文件内容不可读")
 
             stage = "parse"
             # 解析 + 结构感知切分（标题 / 列表 / 表格 / 页码结构在此保留）
             ext = doc.name.rsplit(".", 1)[-1].lower() if "." in doc.name else None
-            drafts = split_blocks(parse_document(data, ext))
+            drafts = await anyio.to_thread.run_sync(
+                lambda: split_blocks(parse_document(data, ext))
+            )
             if not drafts:
                 raise BizError("文档内容为空或无法切分")
 

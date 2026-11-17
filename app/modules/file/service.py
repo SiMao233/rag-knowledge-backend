@@ -35,7 +35,7 @@ class FileContent:
     data: bytes | None = None
 
 
-def _extract_ext(filename: str | None) -> str | None:
+def extract_ext(filename: str | None) -> str | None:
     """从原始文件名提取扩展名（不含点，小写）；无扩展名返回 None。"""
     if not filename:
         return None
@@ -74,7 +74,7 @@ class FileService:
         uploader_id: UUID | None,
         biz_type: FileBizType | None = None,
     ) -> FileOut:
-        ext = _extract_ext(file.filename)
+        ext = extract_ext(file.filename)
         if ext and ext not in settings.file_allowed_extensions:
             raise ValidateError(f"不支持的文件类型: {ext}")
 
