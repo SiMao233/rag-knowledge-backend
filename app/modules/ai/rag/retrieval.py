@@ -11,7 +11,7 @@
 
 ⚠️ 边界：Query Rewrite（多轮指代 / 省略补全，见 `query.py`）由**调用方在 chat 层**完成，
 本模块只接受一个已定稿的 query 字符串 —— 因此检索层依旧不依赖 LLM，
-`retrieve_hits()` 的签名与行为保持不变。
+`retrieve_hits()` 默认把检索依赖失败降级为「无命中」（`strict=True` 时向上抛，供评测使用）。
 
 约束：Agent 绑定的多个知识库应使用同一 embedding 模型（用第一个知识库的模型构造查询向量）。
 
@@ -22,6 +22,7 @@ Qdrant payload 不存文档名，故 `retrieve_hits()` 会批量回查 MySQL 富
 
 from uuid import UUID
 
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ai.steps import SourceType
@@ -40,10 +41,13 @@ def _as_uuid(value: str | None) -> UUID | None:
         return None
 
 
-async def retrieve_hits(db: AsyncSession, config: dict, query: str) -> list[dict]:
+async def retrieve_hits(
+    db: AsyncSession, config: dict, query: str, *, strict: bool = False
+) -> list[dict]:
     """检索命中的片段列表（已富化文档名 / 源文件 ID / 知识库名）。
 
-    无绑定知识库 / 知识库未启用 / 无命中时返回空列表。
+    无绑定知识库 / 知识库未启用 / 无命中 / 检索依赖失败时返回空列表。
+    `strict=True` 时检索依赖失败向上抛（评测需要看到环境错误），默认按无命中降级（Chat 用）。
     返回项：{chunk_id, document_id, document_name, file_id, knowledge_base_id,
     knowledge_base_name, seq_no, content, score, retrievers}
     其中 `score` 为向量相似度（仅向量路命中时非空）；`retrievers` 为命中来源标记，
@@ -74,7 +78,15 @@ async def retrieve_hits(db: AsyncSession, config: dict, query: str) -> list[dict
 
     # Hybrid 检索（向量 + 关键词 + RRF 融合）：走哪条路由 build_retriever() 按配置决定，
     # 知识库边界（kbs）在两路都强制过滤。
-    hits = await build_retriever().retrieve(db, kbs, query)
+    # RAG 是增强能力：Qdrant / embedding / 检索器失败时按“无命中”降级，
+    # 不让单点故障把整个 Chat 打断（AGENTS.md 第 14 条）。
+    try:
+        hits = await build_retriever().retrieve(db, kbs, query)
+    except Exception as exc:  # noqa: BLE001 - 检索失败不得影响 Chat 主流程
+        if strict:
+            raise
+        logger.warning("知识库检索失败，按无命中降级 err={!r}", exc)
+        return []
     if not hits:
         return []
 

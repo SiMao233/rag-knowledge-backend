@@ -519,3 +519,61 @@ async def test_retrieve_hits_reranks_then_enriches_only_final(
     assert hits[0]["document_name"] == "doc.md"  # 富化仍生效
     assert hits[0]["knowledge_base_name"] == "KB"
     assert len(enriched["doc_ids"]) == 2  # 只回查最终条数，不是候选池 30 条
+
+
+async def test_retrieve_hits_degrades_when_retriever_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Qdrant/embedding 失败时按“无命中”降级，不能把整个 Chat 打断。"""
+    from app.modules.knowledge import repository as knowledge_repo
+
+    kb_id = uuid4()
+
+    async def fake_list_kbs(self, ids):
+        return [SimpleNamespace(id=kb_id, status=1, name="KB", embedding_model_id=None)]
+
+    monkeypatch.setattr(knowledge_repo.KnowledgeBaseRepository, "list_by_ids", fake_list_kbs)
+
+    class _BoomRetriever:
+        name = "hybrid"
+
+        async def retrieve(self, db, kbs, query):
+            raise RuntimeError("Qdrant 不可用")
+
+    monkeypatch.setattr(retrievers_module, "build_retriever", lambda: _BoomRetriever())
+
+    hits = await retrieval_module.retrieve_hits(
+        db=None, config={"knowledge_ids": [str(kb_id)]}, query="问题"  # type: ignore[arg-type]
+    )
+
+    assert hits == []
+
+
+async def test_retrieve_hits_strict_reraises_for_eval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """评测需要看到环境错误，不能被 Chat 的降级逻辑吞掉。"""
+    from app.modules.knowledge import repository as knowledge_repo
+
+    kb_id = uuid4()
+
+    async def fake_list_kbs(self, ids):
+        return [SimpleNamespace(id=kb_id, status=1, name="KB", embedding_model_id=None)]
+
+    monkeypatch.setattr(knowledge_repo.KnowledgeBaseRepository, "list_by_ids", fake_list_kbs)
+
+    class _BoomRetriever:
+        name = "hybrid"
+
+        async def retrieve(self, db, kbs, query):
+            raise RuntimeError("Qdrant 不可用")
+
+    monkeypatch.setattr(retrievers_module, "build_retriever", lambda: _BoomRetriever())
+
+    with pytest.raises(RuntimeError):
+        await retrieval_module.retrieve_hits(
+            db=None,
+            config={"knowledge_ids": [str(kb_id)]},
+            query="问题",  # type: ignore[arg-type]
+            strict=True,
+        )

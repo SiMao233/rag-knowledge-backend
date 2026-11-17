@@ -187,7 +187,9 @@ async def retrieve_for_question(
     from app.modules.ai.rag.retrieval import retrieve_hits
 
     with override_settings(rag_top_k=top_k):
-        return await retrieve_hits(db, {"knowledge_ids": [knowledge_base_id]}, query)
+        return await retrieve_hits(
+            db, {"knowledge_ids": [knowledge_base_id]}, query, strict=True
+        )
 
 
 def _hit_detail(hits: Sequence[Mapping[str, Any]], expected_evidence: Sequence[str]) -> list[dict]:
