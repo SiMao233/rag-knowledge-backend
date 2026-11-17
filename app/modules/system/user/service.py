@@ -7,7 +7,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.pagination import PageParams, PageResult
-from app.core.exceptions import BizError, NotFoundError
+from app.core.exceptions import BizError, NotFoundError, PermissionDeniedError
 from app.core.security import hash_password
 from app.middleware.authentication import UserContext
 from app.modules.iam.service import revoke_all_sessions
@@ -54,7 +54,9 @@ class UserService:
         return UserOut.model_validate(user)
 
     # 创建用户：校验用户名/邮箱唯一性与角色 ID 有效性，加密密码后入库
-    async def create(self, req: UserCreate) -> UserOut:
+    async def create(self, req: UserCreate, operator: UserContext | None = None) -> UserOut:
+        if req.is_superuser:
+            await self._ensure_superuser(operator)
         if await self.repo.get_by_username(req.username):
             raise BizError("用户名已存在")
         if req.email and await self.repo.get_by_email(req.email):
@@ -62,6 +64,8 @@ class UserService:
         roles = await self.repo.get_roles_by_ids(req.role_ids)
         if len(roles) != len(set(req.role_ids)):
             raise BizError("存在无效的角色 ID")
+        if any(role.is_builtin for role in roles):
+            await self._ensure_superuser(operator)
         user = User(
             username=req.username,
             password_hash=hash_password(req.password),
@@ -75,37 +79,48 @@ class UserService:
         user.roles = roles
         return UserOut.model_validate(await self.repo.create(user))
 
-    # 更新用户：校验邮箱唯一性，支持更新角色关联
+    # 更新用户：只写请求里出现的字段，避免默认值覆盖未提交的字段
     async def update(self, user_id: UUID, req: UserUpdate, operator: UserContext | None = None) -> UserOut:
         user = await self.repo.get_by_id(user_id)
         if not user:
             raise NotFoundError("用户不存在")
-        if req.email and req.email != user.email:
-            if await self.repo.get_by_email(req.email, exclude_id=user_id):
-                raise BizError("邮箱已被使用")
-        user.nickname = req.nickname
-        user.email = req.email
-        user.phone = req.phone
-        user.avatar = req.avatar
-        user.status = req.status
-        user.is_superuser = req.is_superuser
+        fields = req.model_fields_set
+        # 超管只能由超管管理：防止普通用户给自己提权或改掉现有超管
+        if user.is_superuser or ("is_superuser" in fields and req.is_superuser):
+            await self._ensure_superuser(operator)
+        if (
+            "email" in fields
+            and req.email
+            and req.email != user.email
+            and await self.repo.get_by_email(req.email, exclude_id=user_id)
+        ):
+            raise BizError("邮箱已被使用")
+        for field in ("nickname", "email", "phone", "avatar", "status", "is_superuser"):
+            if field in fields:
+                setattr(user, field, getattr(req, field))
         if req.role_ids is not None:
             roles = await self.repo.get_roles_by_ids(req.role_ids)
             if len(roles) != len(set(req.role_ids)):
                 raise BizError("存在无效的角色 ID")
+            if any(role.is_builtin for role in roles):
+                await self._ensure_superuser(operator)
             user.roles = roles
         result = UserOut.model_validate(await self.repo.update(user))
         # 禁用账号：强制踢掉该用户所有在线会话
-        if req.status == 0:
+        if "status" in fields and req.status == 0:
             await revoke_all_sessions(self.redis, user_id)
         logger.info("更新用户 user_id={} by={}", user_id, operator.username if operator else "system")
         return result
 
     # 重置用户密码：重新生成并保存密码哈希（user_id 从请求体获取）
-    async def reset_password(self, req: UserResetPassword) -> None:
+    async def reset_password(
+        self, req: UserResetPassword, operator: UserContext | None = None
+    ) -> None:
         user = await self.repo.get_by_id(req.user_id)
         if not user:
             raise NotFoundError("用户不存在")
+        if user.is_superuser:
+            await self._ensure_superuser(operator)
         user.password_hash = hash_password(req.password)
         await self.repo.update(user)
         # 改密码后强制踢掉该用户所有在线会话（旧密码对应的 token 全部失效）
@@ -126,3 +141,13 @@ class UserService:
             user_id, user.username, operator.username if operator else "system",
         )
         return user
+
+    async def _ensure_superuser(self, operator: UserContext | None) -> None:
+        """超管专属操作：只有当前操作者本身是超管才放行。"""
+        if operator is None or operator.user_id is None:
+            raise PermissionDeniedError("只有超级管理员可以执行该操作")
+        # 延迟导入：避免与 permission 模块形成导入环
+        from app.modules.system.permission.repository import PermissionRepository
+
+        if not await PermissionRepository(self.repo.db).is_superuser(operator.user_id):
+            raise PermissionDeniedError("只有超级管理员可以执行该操作")

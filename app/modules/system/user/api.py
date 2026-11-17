@@ -70,9 +70,11 @@ async def get_user(
     dependencies=[Depends(require_permissions(PermissionCode.USER_CREATE))],
 )
 async def create_user(
-    req: UserCreate, service: Annotated[UserService, Depends(get_service)]
+    req: UserCreate,
+    current: CurrentUserDep,
+    service: Annotated[UserService, Depends(get_service)],
 ) -> ApiResponse[UserOut]:
-    return success(data=await service.create(req))
+    return success(data=await service.create(req, current))
 
 
 # 更新用户接口：根据 ID 更新用户信息
@@ -83,9 +85,12 @@ async def create_user(
     dependencies=[Depends(require_permissions(PermissionCode.USER_UPDATE))],
 )
 async def update_user(
-    user_id: UUID, req: UserUpdate, service: Annotated[UserService, Depends(get_service)]
+    user_id: UUID,
+    req: UserUpdate,
+    current: CurrentUserDep,
+    service: Annotated[UserService, Depends(get_service)],
 ) -> ApiResponse[UserOut]:
-    return success(data=await service.update(user_id, req), message="更新成功")
+    return success(data=await service.update(user_id, req, current), message="更新成功")
 
 
 # 重置密码接口：管理员重置指定用户密码（user_id 放在 body 中）
@@ -97,9 +102,10 @@ async def update_user(
 )
 async def reset_password(
     req: UserResetPassword,
+    current: CurrentUserDep,
     service: Annotated[UserService, Depends(get_service)],
 ) -> ApiResponse[None]:
-    await service.reset_password(req)
+    await service.reset_password(req, current)
     return success(message="密码重置成功")
 
 
