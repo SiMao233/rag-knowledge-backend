@@ -138,6 +138,8 @@ class AgentService:
             # mode="json"：把 knowledge_ids 等 UUID 对象转成字符串，否则 JSON 列序列化报错
             agent.config = req.config.model_dump(mode="json")
             # 修改配置后进入待发布（draft 尚未发布过，保持 draft）
+            # shortcut: pending 统一按「线上跑 current_version」处理；paused 改配置也会恢复旧版本，
+            # 需要区分「暂停中改配置」时再加独立 dirty/pending 字段（迁移）。
             if agent.status != AgentStatus.DRAFT.value:
                 agent.status = AgentStatus.PENDING.value
 
@@ -153,7 +155,7 @@ class AgentService:
             agent.status = req.status.value
         return AgentOut.model_validate(await self.repo.update(agent)), old_status
 
-    # 删除 Agent（仅草稿 / 待发布 / 停止状态可删除，避免误删运行中的线上服务）
+    # 删除 Agent（仅草稿 / 停止状态可删除；pending 仍在服务旧版本，按线上处理）
     # 返回被删除对象，供 API 层写入操作日志摘要
     async def delete(self, agent_id: UUID) -> Agent:
         agent = await self.repo.get_by_id(agent_id)
@@ -162,9 +164,8 @@ class AgentService:
         if agent.status not in (
             AgentStatus.DRAFT.value,
             AgentStatus.STOPPED.value,
-            AgentStatus.PENDING.value,
         ):
-            raise BizError("仅草稿、待发布或停止状态的 Agent 可删除")
+            raise BizError("仅草稿或停止状态的 Agent 可删除")
         await self.repo.delete(agent)
         return agent
 
@@ -199,7 +200,7 @@ class AgentService:
         versions = await self.version_repo.list_by_agent(agent_id)
         return [AgentVersionOut.model_validate(v) for v in versions]
 
-    # 切换版本（回滚）：用目标版本快照覆盖当前配置，状态进入待发布（需再发布生效）
+    # 切换版本（回滚）：current_version 立即指向目标版本（pending 仍服务该版本）
     # 返回 (更新后的 Agent, 回滚前版本号)：供 API 层记录版本回滚日志
     async def switch_version(
         self, agent_id: UUID, req: AgentVersionSwitch
@@ -218,7 +219,7 @@ class AgentService:
         if req.version == agent.current_version:
             raise BizError("目标版本已是当前版本")
         old_version = agent.current_version
-        # 回滚：恢复配置到目标版本快照，进入待发布（需再发布生效）
+        # 回滚：恢复配置到目标版本快照；pending 仍服务 current_version
         agent.config = dict(target.config)
         agent.current_version = req.version
         agent.status = AgentStatus.PENDING.value
@@ -232,9 +233,8 @@ class AgentService:
         if agent.status in (
             AgentStatus.PAUSED.value,
             AgentStatus.STOPPED.value,
-            AgentStatus.PENDING.value,
         ):
-            raise BizError("Agent 已暂停/停止/待发布，无法运行")
+            raise BizError("Agent 已暂停/停止，无法运行")
         if not agent.current_version:
             raise BizError("Agent 尚未发布，无法运行")
         # 延迟导入：避免 agent.management 与 ai 模块循环依赖

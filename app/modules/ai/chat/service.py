@@ -340,9 +340,8 @@ class AiChatService:
         if agent.status in (
             AgentStatus.PAUSED.value,
             AgentStatus.STOPPED.value,
-            AgentStatus.PENDING.value,
         ):
-            raise BizError("Agent 已暂停/停止/待发布，无法运行")
+            raise BizError("Agent 已暂停/停止，无法运行")
         if not agent.current_version:
             raise BizError("Agent 尚未发布，无法运行")
         # 方案 B：运行时读 current_version 对应的版本快照（发布后生效，修改草稿不影响线上）
