@@ -139,6 +139,7 @@ PERMISSION_TREE: list[dict] = [
                     _btn(AgentPermissionCode.AGENT_PUBLISH, "发布 Agent"),
                     _btn(AgentPermissionCode.AGENT_RUN, "触发运行"),
                     _btn(AgentPermissionCode.AGENT_VERSION_LIST, "版本列表"),
+                    _btn(AgentPermissionCode.AGENT_VERSION_SWITCH, "切换版本"),
                 ],
             },
             {
