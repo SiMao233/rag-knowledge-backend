@@ -34,6 +34,7 @@ from app.modules.ai.analytics.registry import (
     MetricCode,
     SortOrder,
     StatusFilter,
+    TimeRangeCode,
     resolve_time_range,
 )
 from app.modules.ai.rag.grounding import has_non_kb_tools
@@ -179,6 +180,7 @@ def test_metric_and_dimension_are_enumerated_in_wire_schema() -> None:
 
     assert properties["metric"]["enum"] == [code.value for code in MetricCode]
     assert properties["dimension"]["enum"] == [code.value for code in DimensionCode]
+    assert properties["time_range"]["enum"] == [code.value for code in TimeRangeCode]
     assert _enum_of(properties["status"]) == [item.value for item in StatusFilter]
     assert _enum_of(properties["sort"]) == [item.value for item in SortOrder]
     assert _enum_of(properties["call_type"]) == [item.value for item in UsageCallType]
@@ -851,3 +853,115 @@ def test_invalid_chart_value_fails_schema_validation() -> None:
     # 合法取值（含省略）都能通过，且不会把其它参数一起判错
     assert schema.model_validate({"metric": "ai_calls", "dimension": "agent"}).chart is None
     assert schema.model_validate(payload | {"chart": "pie"}).chart is ChartType.PIE
+
+
+# ---- 小时粒度、空值与字节预算（阶段 6）----
+
+
+async def test_hour_dimension_default_limit_is_24(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hour 不传 limit 时默认 24 行；查询窗口仍由时间预设决定（此处 7 天）。"""
+    fake_database.rows = [("2026-10-14 13:00", 5)]
+    _patch_global_scope(monkeypatch)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    _text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "ai_calls",
+            "dimension": "hour",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+        },
+    )
+
+    assert artifact["limit"] == 24
+    assert artifact["rows"][0]["name"] == "2026-10-14 13:00"
+    stmt = fake_database.sessions[0].statements[0]
+    assert stmt._limit == 25  # limit + 1 判截断
+    # 时间窗口没有被默认行数缩成一天：WHERE 仍覆盖 7 个自然日
+    bounds = sorted(v for v in stmt.compile().params.values() if isinstance(v, datetime))
+    assert (bounds[1] - bounds[0]).days == 7
+
+
+async def test_avg_latency_null_value_end_to_end(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """平均延迟为 NULL 时：载荷是 `null`、文本是 `-`，不得写成 0。"""
+    fake_database.rows = [("deepseek-v4-flash", None)]
+    _patch_global_scope(monkeypatch)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "avg_latency_ms",
+            "dimension": "model",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+        },
+    )
+
+    assert artifact["rows"] == [{"name": "deepseek-v4-flash", "value": None}]
+    assert "| deepseek-v4-flash | - |" in text
+
+
+async def test_byte_budget_trims_rows_and_syncs_metadata(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超 64 KiB（此处调小预算以便构造）：少返回几行，元数据与摘要同步，artifact 仍能通过守卫。"""
+    from app.modules.ai.chat.messages import split_tool_artifact
+
+    names = [f"{index:02d}-" + "很长的中文分组名称" * 4 for index in range(12)]
+    fake_database.rows = [(name, 7, "1.234567") for name in names]
+    _patch_global_scope(monkeypatch)
+    monkeypatch.setattr(analytics_query, "RESULT_MAX_BYTES", 1800)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    text, artifact = await _raw_call(
+        tool,
+        {
+            "metric": "ai_calls",
+            "metrics": ["total_cost"],
+            "dimension": "agent",
+            "start_date": "2026-10-08",
+            "end_date": "2026-10-14",
+            "limit": 12,
+        },
+    )
+
+    kept = len(artifact["rows"])
+    assert 0 < kept < 12
+    assert artifact["rowCount"] == artifact["limit"] == kept
+    assert artifact["truncated"] is True
+    assert artifact["kind"] == "series"
+    # 保留排名靠前的行（原顺序前 kept 个）
+    assert [row["name"] for row in artifact["rows"]] == names[:kept]
+    assert "结果体积超过上限" in text
+    assert len(json.dumps(artifact, ensure_ascii=False).encode("utf-8")) <= 1800
+    # 工具产出的载荷必须能通过下游守卫（否则前端拿不到数据）
+    assert split_tool_artifact(artifact) == (None, artifact)
+    assert audit_records[0]["detail"]["trimmedByBudget"] == 12 - kept
+    assert audit_records[0]["detail"]["rows"] == kept
+
+
+async def test_byte_budget_degradation_is_explicit_not_silent(
+    analytics_settings, fake_database, audit_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连 1 行都放不下：显式降级（空 artifact + 可读原因 + 审计标记），不静默返回「完整」结果。"""
+    fake_database.rows = [("deepseek", 7), ("qwen", 3)]
+    _patch_global_scope(monkeypatch)
+    monkeypatch.setattr(analytics_query, "RESULT_MAX_BYTES", 1)
+
+    tool = _business_tool(ToolContext(user_id=uuid4(), agent_id=uuid4()))
+    text, artifact = await _raw_call(
+        tool, {"metric": "ai_calls", "dimension": "model", "limit": 2}
+    )
+
+    assert artifact == {}
+    assert "体积过大" in text
+    assert "缩小时间范围或降低 limit" in text
+    assert audit_records[0]["status"] == 1  # 查询本身成功，只是结构化结果降级
+    assert audit_records[0]["detail"]["degraded"] == "byte_budget"
+    assert audit_records[0]["error_msg"] == "byte_budget_exceeded"

@@ -219,8 +219,9 @@ class Settings(BaseSettings):
     analytics_enabled: bool = True
     # 单次数据查询超时（秒）：超时抛 TimeoutError，由工具异常中间件转成可读文案
     analytics_timeout_s: float = 10.0
-    # 单次返回的分组数上限（模型请求的 limit 会被夹紧到该值，不报错）
-    analytics_max_rows: int = 50
+    # 单次返回的分组数上限（模型请求的 limit 会被夹紧到该值，不报错）；
+    # 结构化结果另受 64 KiB 字节预算约束（超出时继续少返回几行，并标记 truncated）
+    analytics_max_rows: int = 100
     # 查询时间跨度上限（天）：与 usage 的 MAX_RANGE_DAYS 口径一致，防止全表扫描
     analytics_max_range_days: int = 366
     # 单轮对话内 business_data_query 的调用次数上限（防模型反复查数据烧 token）

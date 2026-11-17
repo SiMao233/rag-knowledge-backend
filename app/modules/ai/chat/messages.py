@@ -31,7 +31,7 @@ from langchain_core.messages import (
 )
 from loguru import logger
 
-from app.modules.ai.steps import ResultKind, StepKind
+from app.modules.ai.steps import RESULT_MAX_BYTES, ResultKind, StepKind
 from app.modules.ai.tooling.registry import tool_capability
 
 # 注入「参考资料」的提示词模板（纯 RAG 模式单独挂 SystemMessage；工具模式拼进 system_prompt）
@@ -73,10 +73,6 @@ NO_EVIDENCE_PROMPT = (
 
 # tool 事件结果摘要最大长度（避免把整篇资料推给前端）
 TOOL_OUTPUT_LIMIT = 500
-
-# 工具结构化结果（result）的尺寸上限（UTF-8 字节）：
-# 超限时只丢弃 result（保留文本与工具状态），避免 SSE 帧与 ai_message.steps（JSON 列）被撑大。
-RESULT_MAX_BYTES = 64 * 1024
 
 # 已登记的结构化结果类型（新增类型必须先在 `ResultKind` 登记）
 RESULT_KINDS: frozenset[str] = frozenset(kind.value for kind in ResultKind)

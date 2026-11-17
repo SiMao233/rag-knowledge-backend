@@ -214,15 +214,24 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
 
         指标 metric：ai_calls=模型调用次数、input_tokens=输入 Token、output_tokens=输出 Token、
         total_tokens=Token 总量、total_cost=调用成本（元）、error_count=失败调用次数。
+        avg_latency_ms=平均延迟（毫秒；整组没有延迟数据时为 null，不是 0）、
+        success_rate=成功率（百分比 0–100，两位小数）、cost_per_call=单次成本（元，六位小数）。
+        注意：比率类指标先应用过滤再计算（例如 status=failed 时 success_rate 恒为 0）。
         metrics：**额外指标**（可选，最多 5 个），与 metric 一起构成多系列结果（主指标 metric 决定
         排序与默认展示权重）。重复的指标会被忽略（与 metric 相同、或 metrics 内部重复都只算一次），
         去重后超过 5 个会报错；只想要一个指标时不要传 metrics。
         维度 dimension：agent=按 Agent、model=按模型、organization=按组织、user=按用户、
-        provider=按模型供应商、day=按业务自然日（day 固定取最近 N 个有数据的日期并按时间正序展示）。
-        时间范围：time_range 预设（today / yesterday / last_7d / last_30d / this_month /
-        last_month，默认 last_7d），或由 start_date / end_date 指定自然日区间
-        （格式 YYYY-MM-DD，两端都含；提供后忽略 time_range）。
-        limit：返回分组数上限（不传则 day 维度 31、其它维度 20；超过服务端上限会被夹紧）。
+        provider=按模型供应商、hour=按业务时区小时（桶名 YYYY-MM-DD HH:00）、
+        day=按业务自然日、week=按业务周（桶名是该周周一）。
+        时间维度固定取最近 N 个有数据的桶、再按时间正序展示，sort 对它们无效。
+        时间范围：time_range 预设（today / yesterday / last_24h / last_7d / last_30d /
+        this_month / last_month，默认 last_7d），或由 start_date / end_date 指定自然日区间
+        （格式 YYYY-MM-DD，两端都含；提供后忽略 time_range）。last_24h 是**滚动窗口**：
+        从当前时刻往前 24 小时（如 10-13 11:00 ~ 10-14 11:00），不按自然日对齐；
+        问「最近 24 小时」用它，问「今天 / 昨天」用 today / yesterday。
+        limit：返回分组数上限（不传则 hour 24 / day 31 / week 12 / 其它维度 20；
+        超过服务端上限会被夹紧）。它只决定返回多少行，**不改变查询时间范围**。
+        结果超过体积上限时会继续少返回若干行（truncated=true），需要完整数据请缩小时间范围。
         sort：排序方向 desc=按所选指标降序取最高的 N 组（默认，问「什么最多」用它）、
         asc=按所选指标升序取最低的 N 组（问「什么最少」用它）；多指标时按主指标 metric 排；
         对 dimension=day 无效（时间维度固定最近 N 个 + 时间正序）。
@@ -317,6 +326,39 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
             )
             return f"{exc}\n{catalog_text()}", {}
 
+        # 结构化结果按**最终 JSON 的 UTF-8 字节数**收敛到 64 KiB：优先少返回几行，
+        # 而不是让下游守卫整条丢掉 result（那样前端就拿不到任何数据）。
+        fitted = analytics_query.fit_result(result, chart_type)
+        if fitted is None:
+            # 极小概率：连 1 行都放不下。必须显式降级并给出原因，不得静默丢结果。
+            logger.warning(
+                "业务数据结果超出字节预算且无法缩减 user_id={} agent_id={} rows={}",
+                user_id,
+                agent_id,
+                len(result.rows),
+            )
+            await _record_analytics_audit(
+                user_id=user_id,
+                agent_id=agent_id,
+                detail={
+                    **base_detail,
+                    "metrics": [code.value for code in result.metrics],
+                    "filters": applied.labels,
+                    "timeRange": window.label,
+                    "rows": len(result.rows),
+                    "degraded": "byte_budget",
+                },
+                status=1,
+                error_msg="byte_budget_exceeded",
+            )
+            text = analytics_query.render_result(result)
+            return (
+                f"{text}\n\n查询结果体积过大，无法在单次返回限制内给出结构化结果。"
+                "请缩小时间范围或降低 limit 后重新调用本工具。",
+                {},
+            )
+
+        result, payload = fitted
         text = analytics_query.render_result(result)
         await _record_analytics_audit(
             user_id=user_id,
@@ -330,12 +372,14 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
                 "end": window.end.isoformat(),
                 "rows": len(result.rows),
                 "truncated": result.truncated,
+                # 因 64 KiB 预算再缩减的行数（0 = 未触发）
+                "trimmedByBudget": result.budget_trimmed,
                 "limit": result.limit,
                 "scope": "all" if scope is None else "self",
                 "elapsedMs": round((time.perf_counter() - started_at) * 1000),
             },
             status=1,
         )
-        return text, analytics_query.build_result_payload(result, chart_type)
+        return text, payload
 
     return business_data_query

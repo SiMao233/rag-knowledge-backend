@@ -6,13 +6,15 @@
 - **执行**：行数上限夹紧到 `analytics_max_rows`，多取一行用于判定「是否被截断」；
   超时由 `analytics_timeout_s` 强制（`asyncio.timeout`），超时抛 `TimeoutError`，
   由工具的异常中间件统一转成可读文案（不把库异常细节暴露给模型）；
-- **渲染**：摘要 + markdown 表格 + 截断 / 空结果说明 + 「数字必须逐字引用」的硬约束。
+- **渲染**：摘要 + markdown 表格 + 截断 / 空结果说明 + 「数字必须逐字引用」的硬约束；
+- **收敛**：`fit_result` 按最终 JSON 的 UTF-8 字节数缩减行数，保证结构化结果不超过
+  `RESULT_MAX_BYTES`（64 KiB）；缩减后 `rowCount` / `limit` / `truncated` 与摘要同步。
 
 数据范围（与 `UsageService._scope_user_id` 同源语义）：超级管理员或持有 `usage:stat:all`
 者可查全局；否则强制只看本人数据。**取不到用户身份时不放行**（宁可不答，不可越权）。
 
 排序语义（刻意区分两类维度）：
-- 时间维度 `day`：按时间倒序取最近 N 个有数据的日期，返回时反转为时间正序，便于读趋势
+- 时间维度 `hour` / `day` / `week`：按时间倒序取最近 N 个有数据的桶，返回时反转为时间正序
   （**先选后转**：不是「对全部日期正序再截断」，否则会变成最早的 N 天）；`sort` 对它无效。
 - 其它维度：按所选指标升 / 降序，`desc` 取「该指标最高的 N 组」（Top-N），
   `asc` 取「最低的 N 组」（Bottom-N）—— 排序方向决定的是**取哪 N 组**，不只是展示顺序。
@@ -22,8 +24,9 @@
 """
 
 import asyncio
+import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -46,15 +49,22 @@ from app.modules.ai.analytics.registry import (
     dimension_spec,
     metric_spec,
 )
-from app.modules.ai.steps import ResultKind
+from app.modules.ai.steps import RESULT_MAX_BYTES, ResultKind
 from app.modules.system.organization.model import Organization
 from app.modules.usage.model import AiUsageRecord
 
 # 模型未指定 limit 时的默认分组数
 DEFAULT_LIMIT = 20
-# 时间维度的默认行数：覆盖「近 30 天 / 自然月」的最长窗口（本月可能 31 天），
-# 否则整月趋势会被默认 20 行截断（前端拿到 truncated=true 也画不出完整趋势）
-DEFAULT_DAY_LIMIT = 31
+# 时间维度的默认行数：**只决定未显式指定 limit 时的返回规模**，不限制查询时间范围
+# （时间范围仍由预设计算；长区间由 limit / 字节预算截断并标记 truncated）。
+# - hour 24：一整天的小时桶（更长区间请显式传 limit，上限 ANALYTICS_MAX_ROWS）
+# - day 31：覆盖「近 30 天 / 自然月」
+# - week 12：约一个季度
+DEFAULT_LIMITS: dict[DimensionCode, int] = {
+    DimensionCode.HOUR: 24,
+    DimensionCode.DAY: 31,
+    DimensionCode.WEEK: 12,
+}
 # 分组名展示上限（agent_name 最长 255，直接拼表会把上下文塞满）
 NAME_LIMIT = 40
 # 返回给模型的文本总长上限（表格过长时从尾部裁剪并标注）
@@ -97,6 +107,8 @@ class GroupResult:
     sort: SortOrder = SortOrder.DESC
     # 主指标之后的额外指标（去重、按首次出现顺序；单指标查询为空列表）
     extra_metrics: list[MetricCode] = field(default_factory=list)
+    # 因 64 KiB 字节预算再缩减掉的行数（0 = 未触发；**不写进载荷**，只用于摘要与测试）
+    budget_trimmed: int = 0
 
     @property
     def metrics(self) -> list[MetricCode]:
@@ -105,9 +117,12 @@ class GroupResult:
 
 
 def default_limit(dimension: DimensionCode | str) -> int:
-    """按维度给默认行数：时间维度 31（覆盖近 30 天 / 自然月），其余维度 20。"""
-    return DEFAULT_DAY_LIMIT if dimension_spec(dimension).chronological else DEFAULT_LIMIT
+    """按维度给默认行数：hour 24 / day 31 / week 12，其余维度 20。
 
+    默认值只影响「没传 limit 时返回多少行」，**不影响查询时间范围**（范围由时间预设决定）；
+    时间维度仍是「按桶倒序取最近 N 个 → 展示时正序」。
+    """
+    return DEFAULT_LIMITS.get(dimension_spec(dimension).code, DEFAULT_LIMIT)
 
 def clamp_limit(limit: int | None, *, dimension: DimensionCode | str | None = None) -> int:
     """把请求的分组数夹紧到 `[1, analytics_max_rows]`（超限夹紧，不报错）。
@@ -410,13 +425,73 @@ def _raw_value(row: GroupRow, code: MetricCode, *, multi: bool) -> Any:
     return None if multi else row.value
 
 
-def _result_value(metric: MetricSpec, value: Any) -> int | str:
+def fit_result(
+    result: GroupResult,
+    chart: ChartType | None = None,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[GroupResult, dict] | None:
+    """按**最终 JSON 的 UTF-8 字节数**缩减行数，直到载荷不超过 `RESULT_MAX_BYTES`。
+
+    为什么在生成结果之后做：`split_tool_artifact` 的守卫只能整条丢弃 `result`（前端拿不到
+    任何数据）。这里改为**少返回几行**，并由调用方基于返回的 `GroupResult` 重新渲染摘要，
+    保证 `rows` / `rowCount` / `limit` / `truncated` 与文本口径一致。
+
+    保留规则（不改变指标语义与行内字段）：
+    - 时间维度保留**最近**的桶，行序仍是时间正序（与「取最近 N 个」一致）；
+    - 其它维度保留**排名靠前**的行，行序仍是主指标的 asc/desc。
+
+    返回 `None` 表示「连 1 行都放不下」（信封本身超预算）：调用方必须显式降级并给出原因，
+    不得静默丢结果。行数用**二分**定位，最多 log2(行数) 次序列化，不做逐行重试。
+    """
+    budget = RESULT_MAX_BYTES if max_bytes is None else max_bytes
+    payload = build_result_payload(result, chart)
+    if _json_bytes(payload) <= budget:
+        return result, payload
+
+    chronological = dimension_spec(result.dimension).chronological
+    best: tuple[GroupResult, dict] | None = None
+    low, high = 1, len(result.rows)
+    while low <= high:
+        keep = (low + high) // 2
+        candidate = _trim_rows(result, keep, chronological=chronological)
+        candidate_payload = build_result_payload(candidate, chart)
+        if _json_bytes(candidate_payload) <= budget:
+            best = (candidate, candidate_payload)
+            low = keep + 1
+        else:
+            high = keep - 1
+    return best
+
+
+def _trim_rows(result: GroupResult, keep: int, *, chronological: bool) -> GroupResult:
+    """保留 `keep` 行（时间维度保留最近的行，其它维度保留排名靠前的行）。"""
+    rows = result.rows[-keep:] if chronological else result.rows[:keep]
+    dropped = len(result.rows) - len(rows)
+    return replace(
+        result,
+        rows=rows,
+        # 生效行数收敛为实际返回行数：保持「truncated=true 时 rowCount == limit」的既有不变式
+        limit=len(rows),
+        truncated=result.truncated or dropped > 0,
+        budget_trimmed=result.budget_trimmed + dropped,
+    )
+
+
+def _json_bytes(payload: dict) -> int:
+    """最终 JSON 的 UTF-8 字节数（与 SSE / 落库出口同一序列化方式：ensure_ascii=False）。"""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _result_value(metric: MetricSpec, value: Any) -> int | str | None:
     """结构化载荷里的**原始值**：计数 / Token → int；金额 → 字符串（保精度）。
 
-    查询侧已用 `coalesce(..., 0)` 兜底，理论上不会出现 None；此处仍做防御转换。
+    聚合结果可能是 NULL 时必须**原样返回 `null`**，不得伪装成 0：
+    `avg_latency_ms` 在整组都没有延迟数据时就是 NULL（0 毫秒是错误的事实）。
+    其余指标在表达式里带 `coalesce(..., 0)`，因此不会走到这里。
     """
     if value is None:
-        return 0 if metric.precision == 0 else "0"
+        return None
     if metric.precision == 0:
         return int(value)
     return format(Decimal(str(value)), "f")
@@ -433,8 +508,8 @@ def render_result(result: GroupResult) -> str:
     dimension = dimension_spec(result.dimension)
     ascending = result.sort is SortOrder.ASC
     if dimension.chronological:
-        order_note = "仅含有数据的日期"
-        sort_note = "按日期正序（时间维度固定：取最近 N 个有数据的日期）"
+        order_note = f"仅含有数据的{dimension.label}"
+        sort_note = f"按{dimension.label}正序（时间维度固定：取最近 N 个有数据的{dimension.label}）"
     else:
         order_note = "仅含有数据的分组"
         sort_note = f"按{metric.label}{'升序' if ascending else '降序'}"
@@ -480,7 +555,8 @@ def render_result(result: GroupResult) -> str:
     if result.truncated:
         if dimension.chronological:
             lines.append(
-                f"⚠️ 区间内的可用日期多于上限，仅展示最近 {result.limit} 个有数据的日期。"
+                f"⚠️ 区间内的可用{dimension.label}多于上限，"
+                f"仅展示最近 {result.limit} 个有数据的{dimension.label}。"
             )
         else:
             edge = "最低" if ascending else "最高"
@@ -489,6 +565,13 @@ def render_result(result: GroupResult) -> str:
             )
     if dropped:
         lines.append(f"⚠️ 表格过长，已省略最后 {dropped} 组。")
+    if result.budget_trimmed:
+        # 与「数据库行数上限」区分：这是 64 KiB 载荷预算导致的再缩减
+        where = "较早的" if dimension.chronological else "排名靠后的"
+        lines.append(
+            f"⚠️ 结果体积超过上限，已省略{where} {result.budget_trimmed} 个{dimension.label}；"
+            "如需完整数据请缩小时间范围后重新调用本工具（降低 limit 只会进一步减少返回量）。"
+        )
     lines.append(CITATION_RULE)
     return "\n".join(lines)
 
@@ -508,12 +591,15 @@ def _clip(text: str, limit: int) -> str:
 
 __all__ = [
     "CITATION_RULE",
+    "DEFAULT_LIMITS",
     "DEFAULT_LIMIT",
     "GroupResult",
     "GroupRow",
     "build_result_payload",
     "build_group_query",
     "clamp_limit",
+    "default_limit",
+    "fit_result",
     "format_value",
     "render_result",
     "resolve_scope",

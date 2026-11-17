@@ -57,6 +57,13 @@ class ResultKind(StrEnum):
     SERIES = "series"
 
 
+# 工具结构化结果（`steps[].result`）的尺寸上限（UTF-8 字节）。
+# 工具侧先按**最终 JSON 的实际字节数**缩减行数（见 analytics.query.fit_result）；
+# 这里保留最终守卫：任何来源的 artifact 超限时只丢弃 result，避免撑大 SSE 帧与
+# `ai_message.steps`（JSON 列）。两处共用同一个常量，避免各写一份。
+RESULT_MAX_BYTES = 64 * 1024
+
+
 class SourceType(StrEnum):
     """来源类型：当前仅知识库检索；`WEB` 为后续联网搜索预留。"""
 

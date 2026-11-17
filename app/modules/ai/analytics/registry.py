@@ -8,10 +8,13 @@
 - **每次 LLM 调用写一条记录**（工具模式一轮对话可能多条），因此 `ai_calls` 是「模型调用次数」，
   不等于「对话次数」；`error_count` = `status=0` 的记录数；
 - `total_cost` 由写入时按模型实例单价快照算好（元），此处直接求和；
-- 金额列为 Numeric，求和结果仍是 Decimal → 展示时保留小数位（见 `precision`）。
+- 金额列为 Numeric，求和结果仍是 Decimal → 展示时保留小数位（见 `precision`）；
+- 派生指标：`avg_latency_ms`（可空，整组无延迟数据时为 NULL）、`success_rate`（百分比 0–100）、
+  `cost_per_call`（元，六位小数）——都由受控聚合表达式算出，不接受调用方拼 SQL。
 
 维度口径：与 `usage` 模块的 `UsageDimension` 保持一致（`organization` 需 outerjoin 取当前名称），
-额外提供 `day`（按写入时预计算的业务自然日 `usage_date` 分组，避免运行时依赖 MySQL 时区表）。
+额外提供时间维度：`hour`（业务时区小时桶，`CONVERT_TZ` 用数字偏移，不依赖 MySQL 时区表）、
+`day`（按写入时预计算的业务自然日 `usage_date` 分组）、`week`（该周周一）。
 
 过滤口径：**扁平白名单字段**（`FILTER_SPECS`）——名称类按快照列「包含」匹配（`autoescape` 转义），
 枚举类（状态 / 调用类型）按白名单精确匹配；条件之间一律 AND。过滤只缩小可见数据，不改变数据范围。
@@ -19,9 +22,10 @@
 多指标口径：`metric` 是**主指标**（决定排序与默认展示权重），`metrics` 是**额外指标**
 （去重后最多 `MAX_EXTRA_METRICS` 个）——两者由 `resolve_metrics` 归一为「主指标在前」的唯一列表。
 
-时间范围：预设一律按**业务时区**（`settings.usage_timezone`）解析为精确的本地日边界，
+时间范围：除 `last_24h` 外，预设按**业务时区**（`settings.usage_timezone`）解析为精确的本地日边界，
 再转成 UTC 半开区间 `[start, end)` —— 这样首尾日不会只覆盖半天（`usage.utils.normalize_range`
 用的是「now 往前推 N×24h」的滚动窗口，两者口径不同，故本模块自带解析函数）。
+`last_24h` 是显式的滚动窗口 `[now - 24h, now)`，不对齐自然日。
 """
 
 from collections.abc import Callable, Sequence
@@ -31,7 +35,7 @@ from enum import StrEnum
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 
 from app.common.enums import UsageCallType
 from app.core.config import get_settings
@@ -65,24 +69,30 @@ class MetricCode(StrEnum):
     TOTAL_TOKENS = "total_tokens"
     TOTAL_COST = "total_cost"
     ERROR_COUNT = "error_count"
+    AVG_LATENCY_MS = "avg_latency_ms"
+    SUCCESS_RATE = "success_rate"
+    COST_PER_CALL = "cost_per_call"
 
 
 class DimensionCode(StrEnum):
-    """可分组维度（`day` 为时间维度，排序语义与其它维度不同）。"""
+    """可分组维度（`hour` / `day` / `week` 为时间维度，排序语义与其它维度不同）。"""
 
     AGENT = "agent"
     MODEL = "model"
     ORGANIZATION = "organization"
     USER = "user"
     PROVIDER = "provider"
+    HOUR = "hour"
     DAY = "day"
+    WEEK = "week"
 
 
 class TimeRangeCode(StrEnum):
-    """时间范围预设（业务时区自然日）。"""
+    """时间范围预设（业务时区自然日；`last_24h` 为滚动窗口）。"""
 
     TODAY = "today"
     YESTERDAY = "yesterday"
+    LAST_24H = "last_24h"
     LAST_7D = "last_7d"
     LAST_30D = "last_30d"
     THIS_MONTH = "this_month"
@@ -229,6 +239,60 @@ def _sum_errors() -> Any:
     return func.coalesce(func.sum(case((AiUsageRecord.status == 0, 1), else_=0)), 0)
 
 
+def _avg_latency_ms() -> Any:
+    """平均延迟（毫秒）。
+
+    刻意**不** `coalesce`：`latency_ms` 可空，整组都没有延迟数据时结果应为 NULL
+    （返回 `null`），而不是伪装成 0 毫秒。
+    """
+    return func.round(func.avg(AiUsageRecord.latency_ms), 0)
+
+
+def _success_rate() -> Any:
+    """成功率（百分比 0–100，两位小数）。
+
+    分子只数 `status=1`，分母是该分组全部记录；`NULLIF` 防零除（分组结果里不会出现，
+    但保留防御语义：分母为 0 → NULL 而不是报错）。
+    """
+    success = func.coalesce(func.sum(case((AiUsageRecord.status == 1, 1), else_=0)), 0)
+    return func.round(100 * success / func.nullif(func.count(), 0), 2)
+
+
+def _cost_per_call() -> Any:
+    """单次成本（元，六位小数）：成本总额 / 调用次数，零除返回 NULL。"""
+    total_cost = func.coalesce(func.sum(AiUsageRecord.total_cost), 0)
+    return func.round(total_cost / func.nullif(func.count(), 0), 6)
+
+
+def business_utc_offset() -> str:
+    """业务时区在**查询时刻**的 UTC 偏移（如 `+08:00`），供 MySQL `CONVERT_TZ` 使用。
+
+    用数字偏移而不是时区名：`CONVERT_TZ(dt, '+00:00', '+08:00')` 不依赖 MySQL 时区表
+    （生产环境常常没导入）。整个查询区间共用一个偏移：跨 DST 的时区会有一小时级偏差，
+    当前部署 `Asia/Shanghai` 无 DST，不受影响（已在接口文档写明）。
+    """
+    offset = datetime.now(UTC).astimezone(business_tz()).utcoffset() or timedelta(0)
+    total_minutes = int(offset.total_seconds()) // 60
+    sign = "+" if total_minutes >= 0 else "-"
+    total_minutes = abs(total_minutes)
+    return f"{sign}{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+
+def _local_hour() -> Any:
+    """业务时区的小时桶，桶名形如 `2026-10-14 13:00`（字符串字典序 = 时间序）。"""
+    return func.date_format(
+        func.convert_tz(AiUsageRecord.create_time, "+00:00", business_utc_offset()),
+        "%Y-%m-%d %H:00",
+    )
+
+
+def _week_start() -> Any:
+    """业务周的周一（`WEEKDAY` 周一=0；`TIMESTAMPADD` 允许 INTERVAL 用表达式）。"""
+    return func.timestampadd(
+        text("DAY"), -func.weekday(AiUsageRecord.usage_date), AiUsageRecord.usage_date
+    )
+
+
 METRICS: dict[MetricCode, MetricSpec] = {
     MetricCode.AI_CALLS: MetricSpec(
         code=MetricCode.AI_CALLS,
@@ -278,6 +342,30 @@ METRICS: dict[MetricCode, MetricSpec] = {
         column=None,
         expression=_sum_errors,
     ),
+    MetricCode.AVG_LATENCY_MS: MetricSpec(
+        code=MetricCode.AVG_LATENCY_MS,
+        label="平均延迟",
+        unit="毫秒",
+        precision=0,
+        column="latency_ms",
+        expression=_avg_latency_ms,
+    ),
+    MetricCode.SUCCESS_RATE: MetricSpec(
+        code=MetricCode.SUCCESS_RATE,
+        label="成功率",
+        unit="%",
+        precision=2,
+        column=None,
+        expression=_success_rate,
+    ),
+    MetricCode.COST_PER_CALL: MetricSpec(
+        code=MetricCode.COST_PER_CALL,
+        label="单次成本",
+        unit="元",
+        precision=6,
+        column=None,
+        expression=_cost_per_call,
+    ),
 }
 
 
@@ -313,11 +401,27 @@ DIMENSIONS: dict[DimensionCode, DimensionSpec] = {
         key=lambda: AiUsageRecord.provider_id,
         name=lambda: AiUsageRecord.provider_code,
     ),
+    DimensionCode.HOUR: DimensionSpec(
+        code=DimensionCode.HOUR,
+        label="小时",
+        key=_local_hour,
+        name=_local_hour,
+        chronological=True,
+        data_type=DataType.DATE,
+    ),
     DimensionCode.DAY: DimensionSpec(
         code=DimensionCode.DAY,
         label="日期",
         key=lambda: AiUsageRecord.usage_date,
         name=lambda: AiUsageRecord.usage_date,
+        chronological=True,
+        data_type=DataType.DATE,
+    ),
+    DimensionCode.WEEK: DimensionSpec(
+        code=DimensionCode.WEEK,
+        label="周",
+        key=_week_start,
+        name=_week_start,
         chronological=True,
         data_type=DataType.DATE,
     ),
@@ -426,7 +530,11 @@ class AppliedFilters(NamedTuple):
 
 @dataclass(frozen=True)
 class TimeWindow:
-    """查询区间：UTC 半开 `[start, end)` + 业务时区自然日（含首尾）用于展示与审计。"""
+    """查询区间：UTC 半开 `[start, end)` + 业务时区日期跨度用于展示与审计。
+
+    `last_24h` 是滚动窗口，`start_day` / `end_day` 只表示覆盖到的两个日期；
+    其余预设的 `end_day` 是包含在区间内的最后一个自然日。
+    """
 
     start: datetime
     end: datetime
@@ -586,7 +694,10 @@ def _parse_day(value: str | None, field: str) -> date | None:
 
 
 def _preset_days(code: TimeRangeCode, today: date) -> tuple[date, date]:
-    """预设 → (首个自然日, 末个自然日)，**两端都含**。"""
+    """预设 → (首个自然日, 末个自然日)，**两端都含**。
+
+    `last_24h` 不是自然日区间，由 `resolve_time_range` 单独处理，不进入本函数。
+    """
     if code is TimeRangeCode.TODAY:
         return today, today
     if code is TimeRangeCode.YESTERDAY:
@@ -615,7 +726,8 @@ def resolve_time_range(
 
     优先级：显式 `start_date` / `end_date`（**两端都含**，需成对提供）优先于 `code` 预设；
     两者都没给时用 `last_7d`。跨度超过 `analytics_max_range_days` 直接拒绝（防全表扫描）。
-    `now` 仅供测试注入（默认取当前 UTC 时刻）。
+    `last_24h` 是**真正的滚动窗口** `[now - 24h, now)`，不按自然日对齐；其余预设仍按业务时区
+    自然日边界解析。`now` 仅供测试注入（默认取当前 UTC 时刻）。
     """
     settings = get_settings()
     tz = business_tz()
@@ -633,6 +745,9 @@ def resolve_time_range(
         if custom_end < custom_start:
             raise AnalyticsError("end_date 不能早于 start_date")
         start_day, end_day = custom_start, custom_end
+        start = _local_midnight(start_day, tz)
+        end = _local_midnight(end_day + timedelta(days=1), tz)
+        label = f"{start_day.isoformat()} ~ {end_day.isoformat()}（{settings.usage_timezone}）"
     else:
         if code is None or (isinstance(code, str) and not code.strip()):
             preset = TimeRangeCode.LAST_7D
@@ -644,10 +759,24 @@ def resolve_time_range(
                     f"不支持的时间范围：{code}"
                     f"（可用：{', '.join(item.value for item in TimeRangeCode)}）"
                 ) from None
-        start_day, end_day = _preset_days(preset, today)
+        if preset is TimeRangeCode.LAST_24H:
+            # 滚动窗口：结束时刻取当前时刻，起点严格往前推 24 小时。
+            # 这里刻意不做自然日对齐，否则会变成「今天 + 昨天」两整天。
+            end = moment
+            start = end - timedelta(hours=24)
+            local_start = start.astimezone(tz)
+            local_end = end.astimezone(tz)
+            start_day, end_day = local_start.date(), local_end.date()
+            label = (
+                f"{local_start:%Y-%m-%d %H:%M:%S} ~ "
+                f"{local_end:%Y-%m-%d %H:%M:%S}（{settings.usage_timezone}）"
+            )
+        else:
+            start_day, end_day = _preset_days(preset, today)
+            start = _local_midnight(start_day, tz)
+            end = _local_midnight(end_day + timedelta(days=1), tz)
+            label = f"{start_day.isoformat()} ~ {end_day.isoformat()}（{settings.usage_timezone}）"
 
-    start = _local_midnight(start_day, tz)
-    end = _local_midnight(end_day + timedelta(days=1), tz)
     if (end - start) > timedelta(days=settings.analytics_max_range_days):
         raise AnalyticsError(
             f"查询时间跨度不能超过 {settings.analytics_max_range_days} 天，"
@@ -658,5 +787,5 @@ def resolve_time_range(
         end=end,
         start_day=start_day,
         end_day=end_day,
-        label=f"{start_day.isoformat()} ~ {end_day.isoformat()}（{settings.usage_timezone}）",
+        label=label,
     )

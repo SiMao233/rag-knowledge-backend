@@ -8,7 +8,8 @@
 """
 
 import asyncio
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -24,6 +25,8 @@ from app.modules.ai.analytics.query import (
     build_group_query,
     build_result_payload,
     clamp_limit,
+    default_limit,
+    fit_result,
     format_value,
     render_result,
     resolve_scope,
@@ -40,6 +43,7 @@ from app.modules.ai.analytics.registry import (
     metric_spec,
     resolve_time_range,
 )
+from app.modules.ai.steps import RESULT_MAX_BYTES
 
 WINDOW = resolve_time_range(
     start_date="2026-10-08", end_date="2026-10-14", now=datetime(2026, 10, 14, 3, 0, tzinfo=UTC)
@@ -796,3 +800,255 @@ def test_chart_key_only_appears_when_suggested() -> None:
     assert build_result_payload(series, ChartType.LINE)["chart"] == {"type": "line"}
     assert "chart" not in build_result_payload(table)
     assert "chart" not in build_result_payload(series)
+
+
+# ---- 小时 / 周粒度、派生指标与字节预算（阶段 6）----
+
+
+@pytest.mark.parametrize(
+    ("dimension", "expected"),
+    [
+        (DimensionCode.HOUR, 24),
+        (DimensionCode.DAY, 31),
+        (DimensionCode.WEEK, 12),
+        (DimensionCode.MODEL, 20),
+    ],
+)
+def test_default_limits_per_dimension(
+    analytics_settings, dimension: DimensionCode, expected: int
+) -> None:
+    analytics_settings.analytics_max_rows = 100
+    assert default_limit(dimension) == expected
+    assert clamp_limit(None, dimension=dimension) == expected
+    # 显式 limit 仍受统一上限约束，不会被维度默认值放大
+    assert clamp_limit(999, dimension=dimension) == 100
+
+
+def test_max_rows_default_is_100() -> None:
+    """配置默认值（不是某个部署的 .env 覆盖值）必须是 100。"""
+    from app.core.config import Settings
+
+    assert Settings.model_fields["analytics_max_rows"].default == 100
+
+
+def test_hour_dimension_sql_uses_business_offset_and_formats_hour() -> None:
+    stmt = build_group_query(
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.HOUR,
+        start=WINDOW.start,
+        end=WINDOW.end,
+        scope_user_id=None,
+        limit=24,
+    )
+    compiled = stmt.compile(dialect=mysql.dialect())
+    sql = str(compiled)
+    assert "date_format(convert_tz(ai_usage_record.create_time" in sql.lower()
+    assert "%Y-%m-%d %H:00" in compiled.params.values()
+    assert "+08:00" in compiled.params.values()  # Asia/Shanghai 的数字偏移
+    # 取桶仍是「先倒序取最近 N 个」
+    assert sql.split("ORDER BY")[-1].strip().startswith("date_format(")
+    assert "DESC" in sql.split("ORDER BY")[-1].upper()
+
+
+def test_week_dimension_sql_uses_monday_bucket() -> None:
+    stmt = build_group_query(
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.WEEK,
+        start=WINDOW.start,
+        end=WINDOW.end,
+        scope_user_id=None,
+        limit=12,
+    )
+    sql = str(stmt.compile(dialect=mysql.dialect()))
+    assert "timestampadd(DAY, -weekday(ai_usage_record.usage_date)" in sql
+    assert "ORDER BY timestampadd(DAY, -weekday(" in sql
+
+
+@pytest.mark.parametrize("dimension", [DimensionCode.HOUR, DimensionCode.WEEK])
+def test_hour_and_week_ignore_sort(dimension: DimensionCode) -> None:
+    for sort in (SortOrder.ASC, SortOrder.DESC):
+        order = str(
+            _base_query(dimension=dimension, sort=sort)
+        ).split("ORDER BY")[-1]
+        assert "DESC" in order.upper()
+        assert "metric_total_tokens" not in order
+
+
+async def test_hour_default_limit_does_not_shrink_the_time_window(analytics_settings) -> None:
+    """默认行数只限制返回行数：查询区间仍是预设的完整窗口（近 7 天）。"""
+    analytics_settings.analytics_max_rows = 100
+    window = resolve_time_range("last_7d", now=datetime(2026, 10, 14, 3, tzinfo=UTC))
+    session = RecordingSession(rows=[("2026-10-14 13:00", 5)])
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.HOUR,
+        window=window,
+        scope_user_id=None,
+    )
+    stmt = session.statements[0]
+    assert result.limit == 24
+    assert stmt._limit == 25  # limit + 1 判截断
+    # WHERE 仍是完整 7 天窗口（默认行数没有把它缩成一天）
+    bounds = sorted(v for v in stmt.compile().params.values() if isinstance(v, datetime))
+    assert (window.end - window.start).days == 7
+    assert bounds == [window.start, window.end]
+
+
+async def test_last_24h_query_uses_exact_rolling_bounds(analytics_settings) -> None:
+    """last_24h 的边界原样进入 SQL：不按自然日扩展，也不被默认行数改小。"""
+    now = datetime(2026, 10, 14, 3, 17, 42, tzinfo=UTC)
+    window = resolve_time_range("last_24h", now=now)
+    session = RecordingSession(rows=[])
+
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.HOUR,
+        window=window,
+        scope_user_id=None,
+    )
+
+    stmt = session.statements[0]
+    bounds = sorted(v for v in stmt.compile().params.values() if isinstance(v, datetime))
+    assert window.end == now
+    assert window.end - window.start == timedelta(hours=24)
+    assert bounds == [window.start, window.end]
+    assert result.limit == 24  # hour 的默认行数不受滚动窗口影响
+
+
+async def test_hour_rows_are_reversed_to_chronological_order() -> None:
+    session = RecordingSession(
+        rows=[("2026-10-14 13:00", 5), ("2026-10-14 12:00", 3)]
+    )
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AI_CALLS],
+        dimension=DimensionCode.HOUR,
+        window=WINDOW,
+        scope_user_id=None,
+    )
+    assert [row.name for row in result.rows] == ["2026-10-14 12:00", "2026-10-14 13:00"]
+    assert result.sort is SortOrder.ASC
+
+
+async def test_avg_latency_null_is_preserved_not_zero() -> None:
+    """整组没有延迟数据时：值是 `null`（不是 0），文本渲染为 `-`。"""
+    session = RecordingSession(rows=[("deepseek", None), ("qwen", 120)])
+    result = await run_group_query(
+        session,
+        metrics=[MetricCode.AVG_LATENCY_MS],
+        dimension=DimensionCode.MODEL,
+        window=WINDOW,
+        scope_user_id=None,
+        limit=5,
+    )
+    assert result.rows[0].values == {"avg_latency_ms": None}
+    assert result.rows[1].values == {"avg_latency_ms": 120}
+
+    payload = build_result_payload(result)
+    assert payload["rows"][0]["value"] is None
+    assert payload["columns"][1]["key"] == "value"
+
+    text = render_result(result)
+    assert "| deepseek | - |" in text
+    assert "| qwen | 120 |" in text
+
+
+def _wide_result(*, rows: int, chronological: bool = False) -> GroupResult:
+    """构造一个体积可观的 series 结果（6 指标 × N 行 × 40 字中文名）。"""
+    extra = [
+        MetricCode.INPUT_TOKENS,
+        MetricCode.OUTPUT_TOKENS,
+        MetricCode.TOTAL_TOKENS,
+        MetricCode.TOTAL_COST,
+        MetricCode.ERROR_COUNT,
+    ]
+    values = {
+        "ai_calls": 12,
+        "input_tokens": 3456,
+        "output_tokens": 7890,
+        "total_tokens": 11346,
+        "total_cost": "0.123456",
+        "error_count": 1,
+    }
+    names = [f"{index:03d}-" + "很长的中文分组名称" * 3 + "-tail" for index in range(rows)]
+    return GroupResult(
+        metric=MetricCode.AI_CALLS,
+        extra_metrics=extra,
+        dimension=DimensionCode.HOUR if chronological else DimensionCode.AGENT,
+        window=WINDOW,
+        rows=[GroupRow(name=name, value=12, values=dict(values)) for name in names],
+        limit=rows,
+    )
+
+
+def test_payload_size_guard_for_worst_case() -> None:
+    """最坏规模（100 行 × 6 指标 × 40 字名）必须远低于 64 KiB（行数上限提到 100 的安全性）。"""
+    payload = build_result_payload(_wide_result(rows=100))
+    size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    assert size < RESULT_MAX_BYTES
+
+
+def test_fit_result_keeps_small_payload_untouched() -> None:
+    result = GroupResult(
+        metric=MetricCode.AI_CALLS,
+        dimension=DimensionCode.MODEL,
+        window=WINDOW,
+        rows=[GroupRow(name="deepseek", value=3, values={"ai_calls": 3})],
+        limit=20,
+    )
+    fitted = fit_result(result)
+    assert fitted is not None
+    kept, payload = fitted
+    assert kept is result  # 未超预算时不做任何拷贝 / 截断
+    assert kept.budget_trimmed == 0
+    assert payload["rows"] == [{"name": "deepseek", "value": 3}]
+
+
+def test_fit_result_trims_rows_and_syncs_metadata() -> None:
+    """超预算：保留排名靠前的行，并同步 rowCount / limit / truncated / 摘要。"""
+    result = _wide_result(rows=60)
+    budget = 8 * 1024
+    fitted = fit_result(result, max_bytes=budget)
+    assert fitted is not None
+    kept, payload = fitted
+
+    assert 0 < len(kept.rows) < len(result.rows)
+    assert len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= budget
+    assert payload["rowCount"] == len(kept.rows) == payload["limit"] == kept.limit
+    assert payload["truncated"] is True
+    assert kept.budget_trimmed == len(result.rows) - len(kept.rows)
+    # 指标顺序不变（columns 与 values 的键都沿用主指标在前）
+    assert [column["key"] for column in payload["columns"]] == [
+        "ai_calls",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "total_cost",
+        "error_count",
+    ]
+    # 非时间维度保留排名靠前的行
+    assert kept.rows[0].name == result.rows[0].name
+
+    text = render_result(kept)
+    assert f"已省略排名靠后的 {kept.budget_trimmed} 个" in text
+    assert "结果体积超过上限" in text
+
+
+def test_fit_result_keeps_latest_buckets_for_chronological_dimension() -> None:
+    result = _wide_result(rows=60, chronological=True)
+    fitted = fit_result(result, max_bytes=8 * 1024)
+    assert fitted is not None
+    kept, _payload = fitted
+    assert 0 < len(kept.rows) < len(result.rows)
+    # 时间维度保留最近（尾部）的桶，行序仍是升序
+    assert kept.rows[-1].name == result.rows[-1].name
+    assert [row.name for row in kept.rows] == [row.name for row in result.rows[-len(kept.rows) :]]
+    assert "已省略较早的" in render_result(kept)
+
+
+def test_fit_result_returns_none_when_even_one_row_cannot_fit() -> None:
+    """最小规模仍超限：返回 None（调用方必须显式降级），不能返回「空但标记完整」的结果。"""
+    result = _wide_result(rows=5)
+    assert fit_result(result, max_bytes=1) is None
