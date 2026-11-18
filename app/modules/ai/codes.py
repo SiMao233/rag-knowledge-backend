@@ -12,3 +12,6 @@ class PermissionCode:
     CONVERSATION_LIST = "ai:conversation:list"
     CONVERSATION_CREATE = "ai:conversation:create"
     CONVERSATION_DELETE = "ai:conversation:delete"
+    # 对话审计：列表与详情分开授权，详情正文按更严格权限访问
+    AI_AUDIT_LIST = "ai:audit:list"
+    AI_AUDIT_DETAIL = "ai:audit:detail"

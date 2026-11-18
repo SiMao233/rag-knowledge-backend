@@ -105,6 +105,29 @@ class Settings(BaseSettings):
     # 若网关不支持会返回 400，可在 .env 设 AI_STREAM_USAGE=false 关闭）
     ai_stream_usage: bool = True
 
+    # ---- AI 对话审计（ai_chat_audit）----
+    # 总开关：关闭后不创建/更新审计记录，聊天行为完全不变
+    ai_audit_enabled: bool = True
+    # 正文采集模式：off=仅元数据；summary=脱敏+截断后的关键节点；full=放宽截断上限
+    ai_audit_content_mode: Literal["off", "summary", "full"] = "summary"
+    # 是否把模型原始 reasoning 写入审计（仅 content_mode=full 时生效；默认关闭）
+    ai_audit_store_reasoning: bool = False
+    # 审计保留天数（从 started_at 计算）
+    ai_audit_retention_days: int = Field(default=90, gt=0)
+    # running 记录超过该分钟数视为遗留（进程崩溃/强杀），由巡检标记 abandoned
+    ai_audit_stale_minutes: int = Field(default=30, gt=0)
+    # 开始记录超时 / 结束收尾总预算（毫秒）；结束预算均分给回复落库、用量和审计
+    ai_audit_start_timeout_ms: int = Field(default=500, gt=0)
+    ai_audit_finish_timeout_ms: int = Field(default=2000, gt=0)
+    # 正文与快照上限（summary 模式；full 模式按 4 倍放宽）
+    ai_audit_max_text_chars: int = Field(default=8000, gt=0)
+    ai_audit_max_snippet_chars: int = Field(default=500, gt=0)
+    ai_audit_max_tool_chars: int = Field(default=2000, gt=0)
+    ai_audit_max_snapshot_bytes: int = Field(default=262144, gt=0)
+    # 清理任务：每批行数与单次最多批次数（避免长事务/长时间锁表）
+    ai_audit_cleanup_batch: int = Field(default=500, gt=0)
+    ai_audit_cleanup_max_batches: int = Field(default=20, gt=0)
+
     # ---- 联网搜索（web_search 工具）----
     # 搜索服务 API Key（Tavily / 阿里云百炼 / 博查等，.env 注入，勿硬编码）
     web_search_api_key: str = ""

@@ -31,6 +31,7 @@ from langchain_core.messages import (
 )
 from loguru import logger
 
+from app.modules.ai.chat.runtime import KNOWLEDGE_TOOL
 from app.modules.ai.steps import RESULT_MAX_BYTES, ResultKind, StepKind
 from app.modules.ai.tooling.registry import tool_capability
 
@@ -277,3 +278,28 @@ def collect_steps_from_messages(messages: list[BaseMessage]) -> list[dict]:
             }
         )
     return steps
+
+
+def collect_tool_inputs_from_messages(messages: list[BaseMessage]) -> dict[str, Any]:
+    """同步路径审计用：提取 tool_call_id -> 工具参数（流式路径由 chunk 分片累积）。"""
+    inputs: dict[str, Any] = {}
+    for msg in messages:
+        for call in getattr(msg, "tool_calls", None) or []:
+            if not isinstance(call, dict):
+                continue
+            call_id = call.get("id")
+            if call_id:
+                inputs[call_id] = call.get("args")
+    return inputs
+
+
+def count_retrieval_hits(hits: list[dict] | None, steps: list[dict] | None) -> int:
+    """统计预检索与模型自主 knowledge_retrieval 的命中总数。"""
+    total = len(hits or [])
+    for step in steps or []:
+        if (
+            step.get("kind") == StepKind.TOOL.value
+            and step.get("name") == KNOWLEDGE_TOOL
+        ):
+            total += len(step.get("sources") or [])
+    return total

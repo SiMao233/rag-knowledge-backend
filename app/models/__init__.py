@@ -4,6 +4,9 @@ from app.modules.agent.management.model import Agent, AgentVersion
 # 模型管理
 from app.modules.agent.model.model import ModelInstance, ModelProvider
 
+# AI 对话审计
+from app.modules.ai.audit.model import AiChatAudit
+
 # AI 会话
 from app.modules.ai.model import AiConversation, AiMessage
 
@@ -46,5 +49,6 @@ __all__ = [
     "AgentVersion",
     "AiConversation",
     "AiMessage",
+    "AiChatAudit",
     "AiUsageRecord",
 ]

@@ -684,10 +684,18 @@ async def _run_stream(
     async def noop(*args, **kwargs):
         return None
 
+    audits: list = []
+
+    async def fake_finish(payload):
+        audits.append(payload)
+        return True
+
     monkeypatch.setattr(stream_module, "_retrieve_hits_short_session", fake_retrieve)
     monkeypatch.setattr(stream_module, "_save_reply", noop)
     monkeypatch.setattr(stream_module, "_record_usage", noop)
+    monkeypatch.setattr(stream_module, "finish_turn", fake_finish)
     holder: dict = {}
+    holder["audits"] = audits
     _patch_create_agent(monkeypatch, holder)
 
     llm = FakeChatLlm(reply)
@@ -701,6 +709,8 @@ async def _run_stream(
         user_input=query,
         started_at=time.perf_counter(),
         rewrite_llm=rewrite_llm,
+        request_id="req-test",
+        trace_id="trace-test",
     )
     events = [event async for event in stream_module.stream_chat(ctx)]
     return events, llm, holder
@@ -958,13 +968,21 @@ async def _run_sync(
         return SimpleNamespace(name="A", organization_id=None), resolved_config
 
     async def fake_resolve(_agent_id, _user_input, _user_id, _session_id):
-        return None, []
+        return None, [], None
+
+    async def fake_start(_payload):
+        return None
+
+    async def fake_finish(_payload):
+        return False
 
     async def fake_build(_agent, _config, _session_id=None):
         return LlmRuntime(llm=llm, model_code="fake")
 
     monkeypatch.setattr(service_module, "retrieve_hits", fake_retrieve)
     monkeypatch.setattr(service_module, "persist_usage", fake_usage)
+    monkeypatch.setattr(service_module, "start_turn", fake_start)
+    monkeypatch.setattr(service_module, "finish_turn", fake_finish)
     monkeypatch.setattr(service, "_load_agent_config", fake_load)
     monkeypatch.setattr(service, "_resolve_conversation", fake_resolve)
     monkeypatch.setattr(service, "_build_llm", fake_build)

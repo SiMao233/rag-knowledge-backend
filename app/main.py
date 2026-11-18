@@ -60,6 +60,8 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # 让浏览器能读取请求关联 ID（默认只暴露 CORS 安全头）
+        expose_headers=["X-Request-ID", "X-Trace-ID"],
     )
 
     # 访问日志（记录方法/路径/状态码/耗时/IP）

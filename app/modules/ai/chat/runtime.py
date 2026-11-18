@@ -12,6 +12,7 @@
 
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -239,3 +240,16 @@ class ChatStreamContext:
     output_price: Decimal | None = None
     # 查询改写专用客户端（None 表示不可用 → 改写直接降级为不改写）
     rewrite_llm: ChatOpenAI | None = None
+    # ---- 请求关联与审计（入口层生成/透传，下游不得重新生成）----
+    request_id: str = ""
+    trace_id: str = ""
+    client_request_id: str | None = None
+    attempt: int = 1
+    audit_id: UUID | None = None
+    user_message_id: UUID | None = None
+    ip: str | None = None
+    user_agent: str | None = None
+    # 预检时固定的内容采集模式（结束更新时不再读取可能已变化的配置）
+    content_mode: str = "summary"
+    # 预检开始时的墙钟时间（审计 started_at 使用，与 perf_counter 计时分离）
+    started_at_wall: datetime = field(default_factory=lambda: datetime.now(UTC))

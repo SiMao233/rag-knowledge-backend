@@ -8,6 +8,7 @@
 
 from fastapi import APIRouter
 
+from app.modules.ai.audit.api import router as audit_router
 from app.modules.ai.chat.api import router as chat_router
 from app.modules.ai.conversation.api import router as conversation_router
 from app.modules.ai.tooling.api import router as tooling_router
@@ -19,3 +20,4 @@ router = APIRouter(prefix="/ai")
 router.include_router(chat_router)
 router.include_router(conversation_router)
 router.include_router(tooling_router)
+router.include_router(audit_router)

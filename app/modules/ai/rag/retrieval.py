@@ -127,7 +127,12 @@ def format_context(hits: list[dict], start: int = 0) -> str:
     return "\n\n".join(parts)
 
 
-def build_sources(hits: list[dict], start: int = 0) -> list[dict]:
+def build_sources(
+    hits: list[dict],
+    start: int = 0,
+    *,
+    content_limit: int = SOURCE_SNIPPET_LIMIT,
+) -> list[dict]:
     """把命中片段映射成 `AiSourceOut` 形状的 dict 列表（纯函数，供落库与出参共用）。
 
     必须与同一次 `format_context(hits, start)` 传相同的 `start`：
@@ -146,7 +151,7 @@ def build_sources(hits: list[dict], start: int = 0) -> list[dict]:
             "seq_no": hit.get("seq_no"),
             "score": hit.get("score"),
             "file_id": hit.get("file_id"),
-            "content": (hit.get("content") or "")[:SOURCE_SNIPPET_LIMIT],
+            "content": (hit.get("content") or "")[:content_limit],
         }
         for i, hit in enumerate(hits)
     ]

@@ -25,6 +25,7 @@
 """
 
 import time
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -34,18 +35,37 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.enums import AgentStatus, UsageCallType
 from app.core.config import get_settings
+from app.core.context import current_context
 from app.core.exceptions import BizError, NotFoundError
 from app.modules.agent.management.model import Agent
 from app.modules.agent.management.repository import AgentRepository, AgentVersionRepository
 from app.modules.agent.model.repository import ModelInstanceRepository, ModelProviderRepository
+from app.modules.ai.audit.content import (
+    build_audit_steps,
+    build_prompt_snapshot,
+    enforce_snapshot_size,
+)
+from app.modules.ai.audit.model import (
+    ChatAuditFinishReason,
+    ChatAuditStatus,
+)
+from app.modules.ai.audit.service import (
+    ChatAuditPayload,
+    classify_exception,
+    finish_turn,
+    start_turn,
+)
 from app.modules.ai.chat.messages import (
     accumulate_usage,
     build_messages,
     chunk_reasoning,
     collect_steps_from_messages,
+    collect_tool_inputs_from_messages,
     compose_system_prompt,
+    count_retrieval_hits,
     system_prompt_of,
 )
+from app.modules.ai.chat.metrics import ModelCallCounter
 from app.modules.ai.chat.runtime import (
     FINISH_ABSTAIN,
     FINISH_STOP,
@@ -95,6 +115,11 @@ class AiChatService:
         user_input: str,
         user_id: UUID | None = None,
         session_id: UUID | None = None,
+        *,
+        request_id: str | None = None,
+        trace_id: str | None = None,
+        client_request_id: str | None = None,
+        attempt: int = 1,
     ) -> AiChatOut:
         """同步执行 Agent 对话：加载配置 → 按 config.tools 走智能体（工具调用）或纯 RAG → 调用模型 → 返回回复。
 
@@ -103,8 +128,24 @@ class AiChatService:
         - 证据不足且未配置非知识库工具时直接拒答（固定文案，**不调用 LLM**），
           与流式路径共用 `grounding.py` 的同一套判定。
         """
+        # 入口层生成/透传的请求关联 ID：下游只允许在完全无上下文时兜底生成
+        req_ctx = current_context()
+        if req_ctx is None and request_id is None:
+            logger.bind(event="ai_chat.trace_fallback").info(
+                "同步对话无上游请求上下文，生成兜底请求 ID"
+            )
+        request_id = request_id or (req_ctx.request_id if req_ctx else None) or uuid4().hex
+        trace_id = trace_id or (req_ctx.trace_id if req_ctx else None) or request_id
+        client_request_id = client_request_id or (
+            req_ctx.client_request_id if req_ctx else None
+        )
+        ip = req_ctx.ip if req_ctx else None
+        user_agent = req_ctx.user_agent if req_ctx else None
+
         agent, config = await self._load_agent_config(agent_id)
-        conv_id, history = await self._resolve_conversation(agent_id, user_input, user_id, session_id)
+        conv_id, history, user_message_id = await self._resolve_conversation(
+            agent_id, user_input, user_id, session_id
+        )
         started_at = time.perf_counter()
         runtime = await self._build_llm(agent, config, conv_id)
         llm, model_code = runtime.llm, runtime.model_code
@@ -116,20 +157,63 @@ class AiChatService:
         # 身份经闭包注入工具（数据查询工具据此强制数据范围；其余工具忽略该参数）
         tools = build_tools(config, cited, ToolContext(user_id=user_id, agent_id=agent_id))
         settings = get_settings()
+        call_type = UsageCallType.TOOL.value if tools else UsageCallType.CHAT.value
+        grounding = grounding_prompt_enabled(config)
+        audit = ChatAuditPayload(
+            request_id=request_id,
+            trace_id=trace_id,
+            client_request_id=client_request_id,
+            attempt=attempt,
+            conversation_id=conv_id,
+            user_message_id=user_message_id,
+            agent_id=agent_id,
+            agent_name=agent.name,
+            user_id=user_id,
+            username=None,
+            organization_id=agent.organization_id,
+            model_instance_id=runtime.model_instance_id,
+            provider_id=runtime.provider_id,
+            provider_code=runtime.provider_code,
+            model_code=model_code,
+            call_type=call_type,
+            ip=ip,
+            user_agent=user_agent,
+            user_input=user_input,
+            content_mode=settings.ai_audit_content_mode,
+            started_at=datetime.now(UTC),
+        )
+        audit.audit_id = await start_turn(audit)
+        logger.bind(
+            event="ai_chat.start",
+            request_id=request_id,
+            trace_id=trace_id,
+            conversation_id=conv_id,
+            agent_id=agent_id,
+            user_id=user_id,
+            model=model_code,
+            call_type=call_type,
+        ).info(
+            "AI 对话开始 rid={} tid={} conv={} agent={} model={}",
+            request_id,
+            trace_id,
+            conv_id,
+            agent_id,
+            model_code,
+        )
         reasoning = ""
         steps: list[dict] = []
         # token 用量（同步路径从 usage_metadata 汇总；网关不返回则全 0）
         usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         seen_usage_ids: set[str] = set()
+        model_calls = {"n": 0}
+        call_counter = ModelCallCounter()
         # 证据接地：判定结果 + 提示词开关（与流式路径共用 grounding.py 的同一套函数）
         assessment: EvidenceAssessment | None = None
         abstain = False
         no_evidence_note = False
         finish_reason = FINISH_STOP
-        grounding = grounding_prompt_enabled(config)
-
-        async def _record_usage(status: int, message_id: UUID | None = None) -> None:
-            await persist_usage(
+        async def _record_usage(status: int, message_id: UUID | None = None) -> UUID | None:
+            return await persist_usage(
                 input_tokens=usage["input_tokens"],
                 output_tokens=usage["output_tokens"],
                 total_tokens=usage["total_tokens"],
@@ -145,15 +229,21 @@ class AiChatService:
                 message_id=message_id,
                 input_price=runtime.input_price,
                 output_price=runtime.output_price,
-                call_type=UsageCallType.TOOL.value if tools else UsageCallType.CHAT.value,
+                call_type=call_type,
                 latency_ms=round((time.perf_counter() - started_at) * 1000),
                 status=status,
+                request_id=request_id,
             )
 
+        # 预检索结果（异常路径审计也可能用到，故在 try 之前初始化）
+        context = ""
+        rewrite = None
+        hits: list[dict] = []
+        sources: list[dict] = []
+        tool_inputs: dict = {}
         try:
             # 预检索：与流式路径保持一致 —— 只要绑定知识库就先检索并注入参考资料，
             # 避免工具模式下模型不调工具就"没检索直接答"；同时记录一条 retrieval 步骤。
-            context = ""
             if config.get("knowledge_ids"):
                 # 查询改写（可选）：把「那这个怎么办？」这类指代 / 省略问题结合历史补全成
                 # 自足问题后再检索。⚠️ 只影响检索用 query —— 后面组装消息仍用原始 user_input
@@ -168,6 +258,7 @@ class AiChatService:
                 start = cited["n"]
                 cited["n"] += len(hits)
                 context = format_context(hits, start)
+                sources = build_sources(hits, start)
                 # 拒答时把判定结论写进步骤摘要（与流式路径的文案一致）
                 summary = f"命中 {len(hits)} 条参考资料"
                 if abstain:
@@ -212,7 +303,11 @@ class AiChatService:
                     middleware=build_agent_middleware(config),
                 )
                 msgs = build_messages("", "", history, user_input)
-                result = await agent_graph.ainvoke({"messages": msgs})
+                model_calls["n"] += 1
+                result = await agent_graph.ainvoke(
+                    {"messages": msgs},
+                    config={"callbacks": [call_counter]},
+                )
                 last = result["messages"][-1]
                 reply = last.content if isinstance(last.content, str) else str(last.content)
                 # 汇总所有 AI 消息的推理内容（工具模式下可能分布在多轮中间消息）
@@ -221,6 +316,7 @@ class AiChatService:
                 )
                 # 从完整消息序列反推模型发起的工具调用步骤（非流式无单步耗时）
                 steps.extend(collect_steps_from_messages(result["messages"]))
+                tool_inputs = collect_tool_inputs_from_messages(result["messages"])
                 # 汇总多轮 LLM 调用的 token 用量（按消息 ID 去重）
                 for message in result["messages"]:
                     accumulate_usage(usage, message, seen_usage_ids)
@@ -234,13 +330,65 @@ class AiChatService:
                     grounding=grounding,
                     no_evidence_note=no_evidence_note,
                 )
-                response = await llm.ainvoke(messages, timeout=settings.ai_request_timeout)
+                model_calls["n"] += 1
+                response = await llm.ainvoke(
+                    messages,
+                    timeout=settings.ai_request_timeout,
+                    config={"callbacks": [call_counter]},
+                )
                 reply = response.content if hasattr(response, "content") else str(response)
                 reasoning = chunk_reasoning(response)
                 accumulate_usage(usage, response, seen_usage_ids)
         except Exception as exc:  # noqa: BLE001 - 统一转业务错误
-            logger.exception("LLM 调用失败 agent_id={} model={}", agent_id, model_code)
-            await _record_usage(status=0)
+            audit_status, audit_reason, error_code = classify_exception(exc)
+            latency_ms = round((time.perf_counter() - started_at) * 1000)
+            usage_record_id = await _record_usage(status=0)
+            logger.bind(
+                event="ai_chat.error",
+                request_id=request_id,
+                trace_id=trace_id,
+                conversation_id=conv_id,
+                agent_id=agent_id,
+                model=model_code,
+                error_code=error_code,
+            ).exception("AI 对话失败 rid={} agent_id={} model={}", request_id, agent_id, model_code)
+            if settings.ai_audit_enabled:
+                try:
+                    snapshot, audit_steps = self._audit_content(
+                        mode=audit.content_mode,
+                        config=config,
+                        context=context,
+                        history=history,
+                        rewrite=rewrite,
+                        hits=hits,
+                        sources=sources,
+                        assessment=assessment,
+                        grounding=grounding,
+                        no_evidence_note=no_evidence_note,
+                        abstain=abstain,
+                        steps=steps,
+                        tool_inputs=tool_inputs,
+                    )
+                    audit.apply_result(
+                        status=audit_status,
+                        finish_reason=audit_reason,
+                        error_code=error_code,
+                        error_msg=str(exc),
+                        latency_ms=latency_ms,
+                        model_call_count=max(
+                            model_calls["n"], call_counter.calls, len(seen_usage_ids)
+                        ),
+                        tool_count=sum(
+                            1 for s in steps if s.get("kind") == StepKind.TOOL.value
+                        ),
+                        hit_count=count_retrieval_hits(hits, steps),
+                        prompt_snapshot=snapshot,
+                        steps=audit_steps,
+                        usage_record_id=usage_record_id,
+                    )
+                    await finish_turn(audit)
+                except Exception:  # noqa: BLE001 - 审计失败不得覆盖原始异常
+                    logger.exception("AI 审计收尾失败 request_id={}", request_id)
             raise BizError(f"模型调用失败: {exc}") from exc
         finally:
             await close_llm(runtime.llm)
@@ -255,15 +403,90 @@ class AiChatService:
             message_id = message.id if message else None
 
         # 落库用量：无 user_id / 无会话的测试运行也计入（维度字段留空）
-        await _record_usage(status=1, message_id=message_id)
+        latency_ms = round((time.perf_counter() - started_at) * 1000)
+        usage_record_id = await _record_usage(status=1, message_id=message_id)
 
-        logger.info(
-            "AI chat done agent_id={} model={} user_id={} session={}",
+        audit_status = ChatAuditStatus.SUCCESS
+        audit_reason = (
+            ChatAuditFinishReason.ABSTAIN if abstain else ChatAuditFinishReason.STOP
+        )
+        audit_tool_count = sum(
+            1 for s in steps if s.get("kind") == StepKind.TOOL.value
+        )
+        audit_model_call_count = max(
+            model_calls["n"], call_counter.calls, len(seen_usage_ids)
+        )
+        audit_hit_count = count_retrieval_hits(hits, steps)
+        if settings.ai_audit_enabled:
+            try:
+                snapshot, audit_steps = self._audit_content(
+                    mode=audit.content_mode,
+                    config=config,
+                    context=context,
+                    history=history,
+                    rewrite=rewrite,
+                    hits=hits,
+                    sources=sources,
+                    assessment=assessment,
+                    grounding=grounding,
+                    no_evidence_note=no_evidence_note,
+                    abstain=abstain,
+                    steps=steps,
+                    tool_inputs=tool_inputs,
+                )
+                audit.apply_result(
+                    status=audit_status,
+                    finish_reason=audit_reason,
+                    latency_ms=latency_ms,
+                    model_call_count=audit_model_call_count,
+                    tool_count=audit_tool_count,
+                    hit_count=audit_hit_count,
+                    answer=reply,
+                    reasoning=reasoning,
+                    prompt_snapshot=snapshot,
+                    steps=audit_steps,
+                    assistant_message_id=message_id,
+                    usage_record_id=usage_record_id,
+                )
+                await finish_turn(audit)
+            except Exception:  # noqa: BLE001 - 审计是旁路能力
+                logger.exception("AI 审计收尾失败 request_id={}", request_id)
+
+        logger.bind(
+            event="ai_chat.end",
+            request_id=request_id,
+            trace_id=trace_id,
+            conversation_id=conv_id,
+            agent_id=agent_id,
+            model=model_code,
+            status=audit_status,
+            finish_reason=audit_reason,
+            latency_ms=latency_ms,
+            ttft_ms=None,
+            thinking_ms=None,
+            hit_count=audit_hit_count,
+            tool_count=audit_tool_count,
+            model_call_count=audit_model_call_count,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            total_tokens=usage["total_tokens"],
+            answer_len=len(reply or ""),
+        ).info(
+            "AI 对话结束 rid={} agent_id={} model={} status={} finish={} latency_ms={}",
+            request_id,
             agent_id,
             model_code,
-            user_id,
-            conv_id,
+            audit_status,
+            audit_reason,
+            latency_ms,
         )
+        if finish_reason == FINISH_STOP and not reply:
+            logger.bind(
+                event="ai_chat.empty_answer",
+                request_id=request_id,
+                trace_id=trace_id,
+                conversation_id=conv_id,
+            ).warning("AI 对话正常结束但正文为空 rid={}", request_id)
         return AiChatOut(
             agent_id=agent_id,
             reply=reply,
@@ -285,6 +508,8 @@ class AiChatService:
         user_input: str,
         user_id: UUID | None = None,
         session_id: UUID | None = None,
+        *,
+        attempt: int = 1,
     ) -> ChatStreamContext:
         """流式对话预检：校验 Agent → 读版本快照 → 解析会话（落库 user 消息）→ 构造 LLM。
 
@@ -294,9 +519,68 @@ class AiChatService:
         入口处即打点 `started_at`，作为 `ttft_ms`（首字节耗时）的起点。
         """
         started_at = time.perf_counter()
+        started_at_wall = datetime.now(UTC)
+        req_ctx = current_context()
+        if req_ctx is None:
+            logger.bind(event="ai_chat.trace_fallback").info(
+                "流式预检无上游请求上下文，生成兜底请求 ID"
+            )
+        request_id = req_ctx.request_id if req_ctx else uuid4().hex
+        trace_id = req_ctx.trace_id if req_ctx else request_id
+        client_request_id = req_ctx.client_request_id if req_ctx else None
+        ip = req_ctx.ip if req_ctx else None
+        user_agent = req_ctx.user_agent if req_ctx else None
+
         agent, config = await self._load_agent_config(agent_id)
-        conv_id, history = await self._resolve_conversation(agent_id, user_input, user_id, session_id)
+        conv_id, history, user_message_id = await self._resolve_conversation(
+            agent_id, user_input, user_id, session_id
+        )
         runtime = await self._build_llm(agent, config, conv_id)
+        settings = get_settings()
+        call_type = (
+            UsageCallType.TOOL.value if config.get("tools") else UsageCallType.CHAT.value
+        )
+        audit = ChatAuditPayload(
+            request_id=request_id,
+            trace_id=trace_id,
+            client_request_id=client_request_id,
+            attempt=attempt,
+            conversation_id=conv_id,
+            user_message_id=user_message_id,
+            agent_id=agent_id,
+            agent_name=agent.name,
+            user_id=user_id,
+            username=None,
+            organization_id=agent.organization_id,
+            model_instance_id=runtime.model_instance_id,
+            provider_id=runtime.provider_id,
+            provider_code=runtime.provider_code,
+            model_code=runtime.model_code,
+            call_type=call_type,
+            ip=ip,
+            user_agent=user_agent,
+            user_input=user_input,
+            content_mode=settings.ai_audit_content_mode,
+            started_at=started_at_wall,
+        )
+        audit.audit_id = await start_turn(audit)
+        logger.bind(
+            event="ai_chat.start",
+            request_id=request_id,
+            trace_id=trace_id,
+            conversation_id=conv_id,
+            agent_id=agent_id,
+            user_id=user_id,
+            model=runtime.model_code,
+            call_type=call_type,
+        ).info(
+            "AI 流式对话开始 rid={} tid={} conv={} agent={} model={}",
+            request_id,
+            trace_id,
+            conv_id,
+            agent_id,
+            runtime.model_code,
+        )
         return ChatStreamContext(
             agent_id=agent_id,
             conv_id=conv_id,
@@ -317,6 +601,16 @@ class AiChatService:
             output_price=runtime.output_price,
             # 查询改写客户端（流式阶段请求级会话已归还，但它不依赖会话，可安全传递）
             rewrite_llm=runtime.rewrite_llm,
+            request_id=request_id,
+            trace_id=trace_id,
+            client_request_id=client_request_id,
+            attempt=attempt,
+            audit_id=audit.audit_id,
+            user_message_id=user_message_id,
+            ip=ip,
+            user_agent=user_agent,
+            content_mode=settings.ai_audit_content_mode,
+            started_at_wall=started_at_wall,
         )
 
     # ---- 内部：加载 / 校验 ----
@@ -344,13 +638,51 @@ class AiChatService:
         user_input: str,
         user_id: UUID | None,
         session_id: UUID | None,
-    ) -> tuple[UUID | None, list[tuple[str, str]]]:
+    ) -> tuple[UUID | None, list[tuple[str, str]], UUID | None]:
         """解析会话与多轮历史：有 user_id 时落库（复用/新建），无 user_id（测试运行）不落库。"""
         if user_id is None:
-            return session_id, []
+            return session_id, [], None
         return await self.conv_service.resolve_for_chat(
             agent_id, user_id, session_id, user_input
         )
+
+    def _audit_content(
+        self,
+        *,
+        mode: str,
+        config: dict,
+        context: str,
+        history: list[tuple[str, str]],
+        rewrite: object | None,
+        hits: list[dict],
+        sources: list[dict],
+        assessment: EvidenceAssessment | None,
+        grounding: bool,
+        no_evidence_note: bool,
+        abstain: bool,
+        steps: list[dict],
+        tool_inputs: dict,
+    ) -> tuple[dict, list[dict] | None]:
+        """构造审计用的提示词/检索/工具快照（两条执行路径共用）。"""
+        snapshot = build_prompt_snapshot(
+            mode=mode,
+            system_prompt=compose_system_prompt(
+                system_prompt_of(config),
+                context,
+                grounding=grounding,
+                no_evidence_note=no_evidence_note,
+            ),
+            history_messages=len(history),
+            rewrite=rewrite,
+            hits=hits,
+            sources=sources,
+            assessment=assessment,
+            grounding=grounding,
+            no_evidence_note=no_evidence_note,
+            abstained=abstain,
+        )
+        audit_steps = build_audit_steps(steps, tool_inputs, mode=mode)
+        return enforce_snapshot_size(snapshot, audit_steps, mode=mode)
 
     # ---- 内部：构造 LLM ----
     async def _build_llm(

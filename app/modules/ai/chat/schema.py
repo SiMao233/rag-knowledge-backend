@@ -69,6 +69,7 @@ class AiStreamMetaOut(AiStreamEventOut):
     agent_id: HexUUID
     session_id: HexUUID | None = Field(default=None, description="会话 ID（新建时返回）")
     model: str = Field(default="", description="实际使用的模型标识")
+    request_id: str | None = Field(default=None, description="请求关联 ID（服务端生成）")
 
 class AiStreamDeltaOut(AiStreamEventOut):
     """`delta` 事件：模型增量文本，前端按顺序拼接即为完整回复。"""

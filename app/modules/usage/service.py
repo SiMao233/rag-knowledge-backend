@@ -82,10 +82,11 @@ class UsageService:
         self.repo = UsageRepository(db)
 
     # ---- 写入（供 AI 对话调用）----
-    async def record(self, source: UsageSource) -> None:
+    async def record(self, source: UsageSource) -> AiUsageRecord | None:
         """追加写入一条用量明细。
 
         独立提交、异常仅记日志：用量统计属于旁路能力，**绝不能影响对话主流程**。
+        返回落库记录（供审计表通过 usage_record_id 关联）；失败返回 None。
         """
         try:
             record = AiUsageRecord(
@@ -118,6 +119,7 @@ class UsageService:
                 usage_date=business_date(),
             )
             await self.repo.create(record)
+            return record
         except Exception:  # noqa: BLE001 - 旁路能力，写入失败不得影响主流程
             logger.exception(
                 "用量明细落库失败 user_id={} agent_id={} model={}",
@@ -125,6 +127,7 @@ class UsageService:
                 source.agent_id,
                 source.model_code,
             )
+            return None
 
     # ---- 数据范围 ----
     async def _scope_user_id(self, current: UserContext) -> UUID | None:

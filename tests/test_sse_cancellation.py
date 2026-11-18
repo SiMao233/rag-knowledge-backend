@@ -54,6 +54,17 @@ def _pin_settings():
         setattr(settings, key, value)
 
 
+@pytest.fixture(autouse=True)
+def _no_audit_db(monkeypatch: pytest.MonkeyPatch):
+    """取消测试只验证清理语义，不连接真实 MySQL 写审计。"""
+
+    async def fake_finish(_payload):
+        return True
+
+    monkeypatch.setattr(stream_mod, "finish_turn", fake_finish)
+    yield
+
+
 class SlowChatLlm(FakeChatLlm):
     """可控流式替身：产出 1 段正文后长时间挂起，供「在 `try` 内 await 上取消」命中。"""
 
@@ -316,3 +327,37 @@ async def test_cancel_while_awaiting_inside_try_runs_cleanup() -> None:
 
     assert spy.save_reply_calls == 1
     assert spy.status == 0
+
+
+async def test_cancel_records_cancelled_audit_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取消时审计终态必须是 cancelled，而不是 success/error。"""
+    payloads: list = []
+
+    async def capture(payload):
+        payloads.append(payload)
+        return True
+
+    monkeypatch.setattr(stream_mod, "finish_turn", capture)
+    spy = CleanupSpy()
+    async with _patched_cleanup(spy):
+        ctx = _make_ctx(SlowChatLlm(), conv_id=uuid4())
+        ctx.request_id = "req-cancel"
+        ctx.trace_id = "trace-cancel"
+        gen = stream_mod.stream_chat(ctx)
+        await gen.__anext__()  # meta
+        await gen.__anext__()  # delta
+        pending = asyncio.create_task(gen.__anext__())
+        await asyncio.sleep(0.2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await gen.aclose()
+
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload.request_id == "req-cancel"
+    assert payload.status == "cancelled"
+    assert payload.finish_reason == "cancelled"
+    assert payload.error_code == "CLIENT_CANCELLED"

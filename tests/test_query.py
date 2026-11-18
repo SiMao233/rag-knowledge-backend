@@ -598,13 +598,21 @@ async def test_chat_sync_rewrites_query_for_retrieval_only(
         }
 
     async def fake_resolve(_agent_id, _user_input, _user_id, _session_id):
-        return None, list(REFUND_HISTORY)
+        return None, list(REFUND_HISTORY), None
 
     async def fake_build(_agent, _config, _session_id=None):
         return LlmRuntime(llm=chat_llm, model_code="fake", rewrite_llm=rewrite)
 
+    async def fake_audit_start(_payload):
+        return None
+
+    async def fake_audit_finish(_payload):
+        return False
+
     monkeypatch.setattr(service_module, "retrieve_hits", fake_retrieve)
     monkeypatch.setattr(service_module, "persist_usage", fake_usage)
+    monkeypatch.setattr(service_module, "start_turn", fake_audit_start)
+    monkeypatch.setattr(service_module, "finish_turn", fake_audit_finish)
     monkeypatch.setattr(service, "_load_agent_config", fake_load)
     monkeypatch.setattr(service, "_resolve_conversation", fake_resolve)
     monkeypatch.setattr(service, "_build_llm", fake_build)

@@ -217,6 +217,15 @@ PERMISSION_TREE: list[dict] = [
                     _btn(AiPermissionCode.CONVERSATION_DELETE, "删除会话"),
                 ],
             },
+            {
+                "name": "对话审计",
+                "code": "ai:audit",
+                "type": 2,
+                "children": [
+                    _btn(AiPermissionCode.AI_AUDIT_LIST, "审计列表"),
+                    _btn(AiPermissionCode.AI_AUDIT_DETAIL, "审计详情"),
+                ],
+            },
         ],
     },
     {

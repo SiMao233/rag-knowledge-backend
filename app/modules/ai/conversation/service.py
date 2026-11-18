@@ -114,8 +114,11 @@ class ConversationService:
         user_id: UUID,
         session_id: UUID | None,
         user_input: str,
-    ) -> tuple[UUID, list[tuple[str, str]]]:
-        """解析会话：复用（校验归属）或新建，落库 user 消息，返回 (conv_id, history)。"""
+    ) -> tuple[UUID, list[tuple[str, str]], UUID]:
+        """解析会话：复用（校验归属）或新建，落库 user 消息。
+
+        返回 (conv_id, history, user_message_id)；user_message_id 供审计关联。
+        """
         if session_id is not None:
             conv = await self.conv_repo.get_by_id(session_id)
             if not conv:
@@ -135,10 +138,10 @@ class ConversationService:
             conv = await self.conv_repo.create(conv)
             session_id = conv.id
             history = []
-        await self.msg_repo.create(
+        user_message = await self.msg_repo.create(
             AiMessage(conversation_id=session_id, role="user", content=user_input)
         )
-        return session_id, history
+        return session_id, history, user_message.id
 
     async def load_history(self, conversation_id: UUID) -> list[tuple[str, str]]:
         """加载最近 N 轮历史（user/assistant 对），供多轮上下文组装。"""

@@ -9,7 +9,9 @@
 - `process_document`：后台处理知识库文档（解析 → 切分 → embedding → 写 Qdrant → 双写 MySQL）。
 """
 
-from arq import create_pool
+from zoneinfo import ZoneInfo
+
+from arq import create_pool, cron
 from arq.connections import RedisSettings
 
 from app.core.config import get_settings
@@ -52,6 +54,20 @@ async def process_document(ctx: dict, document_id: str) -> dict:
     return await process_document_task(document_id)
 
 
+async def reconcile_ai_chat_audit(ctx: dict) -> int:
+    """巡检遗留 running 审计记录（进程崩溃/强杀兜底）。"""
+    from app.modules.ai.audit.service import reconcile_stale
+
+    return await reconcile_stale()
+
+
+async def cleanup_ai_chat_audit(ctx: dict) -> int:
+    """按保留期限分批清理审计记录。"""
+    from app.modules.ai.audit.service import cleanup_expired
+
+    return await cleanup_expired()
+
+
 class WorkerSettings:
     """ARQ Worker 配置。"""
 
@@ -61,5 +77,11 @@ class WorkerSettings:
     max_jobs = 10
     # 任务超时（秒）
     job_timeout = 300
-    # 定时任务（预留，后续文档切分/索引等）
-    cron_jobs: list = []
+    # cron 按显式时区计算：hour=3 即北京时间 03:00（不依赖容器默认时区）
+    timezone = ZoneInfo(get_settings().usage_timezone)
+    cron_jobs = [
+        # 每 10 分钟巡检一次遗留 running 记录
+        cron(reconcile_ai_chat_audit, minute={0, 10, 20, 30, 40, 50}, timeout=60),
+        # 每日 03:00（Asia/Shanghai）清理过期审计
+        cron(cleanup_ai_chat_audit, hour=3, minute=0, timeout=300),
+    ]

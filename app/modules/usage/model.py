@@ -1,7 +1,7 @@
 """用量统计数据模型（SQLAlchemy ORM）。
 
-`AiUsageRecord`（ai_usage_record）：模型调用用量明细，每次模型调用一条（追加写入，不修改）。
-- 工具模式一次回答可能有多次 LLM 调用 → 多条例；
+`AiUsageRecord`（ai_usage_record）：对话用量明细，每轮对话一条（追加写入，不修改）。
+- 工具模式一轮回答可能有多次 LLM 调用，token 在该轮内聚合为一条；
 - 维度字段冗余「名称快照」，源数据（用户 / Agent / 模型实例）删除后仍可追溯，统计查询免 JOIN；
 - `usage_date` 在写入时按业务时区（settings.usage_timezone）预计算，供按天分组，
   避免运行时 CONVERT_TZ 依赖 MySQL 时区表。

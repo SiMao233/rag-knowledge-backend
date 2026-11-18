@@ -31,6 +31,7 @@ class OperationLogService:
         target_id: UUID | None = None,
         detail: dict[str, Any] | None = None,
         request: Request | None = None,
+        ip: str | None = None,
         status: int = 1,
         error_msg: str | None = None,
     ) -> None:
@@ -42,7 +43,8 @@ class OperationLogService:
             target_id=target_id,
             method=request.method if request else None,
             path=request.url.path if request else None,
-            ip=get_client_ip(request) if request else None,
+            # 调用方明确传入时使用调用方的可信来源（如 TCP 对端），否则保持原有代理头逻辑
+            ip=ip if ip is not None else (get_client_ip(request) if request else None),
             detail=json.dumps(detail, ensure_ascii=False) if detail else None,
             status=status,
             error_msg=error_msg,

@@ -33,6 +33,21 @@ from loguru import logger
 
 from app.common.enums import UsageCallType
 from app.core.config import get_settings
+from app.modules.ai.audit.content import (
+    build_audit_steps,
+    build_prompt_snapshot,
+    enforce_snapshot_size,
+)
+from app.modules.ai.audit.model import (
+    ChatAuditErrorCode,
+    ChatAuditFinishReason,
+    ChatAuditStatus,
+)
+from app.modules.ai.audit.service import (
+    ChatAuditPayload,
+    classify_exception,
+    finish_turn,
+)
 from app.modules.ai.chat.messages import (
     TOOL_OUTPUT_LIMIT,
     accumulate_usage,
@@ -40,9 +55,11 @@ from app.modules.ai.chat.messages import (
     chunk_reasoning,
     chunk_text,
     compose_system_prompt,
+    count_retrieval_hits,
     split_tool_artifact,
     system_prompt_of,
 )
+from app.modules.ai.chat.metrics import ModelCallCounter
 from app.modules.ai.chat.runtime import (
     FINISH_ABSTAIN,
     FINISH_CANCELLED,
@@ -124,7 +141,7 @@ async def _save_reply(
         return None
 
 
-async def persist_usage(**fields: Any) -> None:
+async def persist_usage(**fields: Any) -> UUID | None:
     """用独立短会话写入一条用量明细（失败只记日志，绝不影响对话主流程）。
 
     统一出口：流式路径（`_record_usage`）与同步路径（`AiChatService.chat`）都经此落库，
@@ -135,9 +152,11 @@ async def persist_usage(**fields: Any) -> None:
 
     try:
         async with AsyncSessionLocal() as db:
-            await UsageService(db).record(UsageSource(**fields))
+            record = await UsageService(db).record(UsageSource(**fields))
+            return record.id if record else None
     except Exception:  # noqa: BLE001 - 旁路能力，落库失败不得影响对话
         logger.exception("AI 用量落库失败 agent_id={}", fields.get("agent_id"))
+        return None
 
 
 async def _record_usage(
@@ -147,13 +166,13 @@ async def _record_usage(
     message_id: UUID | None = None,
     latency_ms: int | None = None,
     status: int = 1,
-) -> None:
+) -> UUID | None:
     """流式路径：按上下文快照落库用量。
 
     刻意与 `_save_reply` 分离：即使没有会话（ARQ 后台任务 / Agent 测试运行）或没有正文，
     只要发生了模型调用就应记录用量，因此**不能**放进 `_save_reply` 的守卫分支。
     """
-    await persist_usage(
+    return await persist_usage(
         input_tokens=usage.get("input_tokens", 0),
         output_tokens=usage.get("output_tokens", 0),
         total_tokens=usage.get("total_tokens", 0),
@@ -175,6 +194,7 @@ async def _record_usage(
         ),
         latency_ms=latency_ms,
         status=status,
+        request_id=ctx.request_id or None,
     )
 
 
@@ -187,6 +207,9 @@ async def _stream_rag_mode(
     parts: list[str],
     reasoning_parts: list[str],
     usage: dict[str, int],
+    usage_ids: set[str],
+    model_calls: dict[str, int],
+    call_counter: ModelCallCounter,
     timer: TokenTimer,
     *,
     grounding: bool,
@@ -197,6 +220,7 @@ async def _stream_rag_mode(
     `grounding` / `no_evidence_note` 由 `stream_chat` 从 grounding.py 的判定结果传入，
     决定是否注入严格接地规则与「本轮无资料」说明（两者都交给 `build_messages`）。
     """
+    model_calls["n"] += 1
     messages = build_messages(
         system_prompt_of(ctx.config),
         context,
@@ -205,9 +229,12 @@ async def _stream_rag_mode(
         grounding=grounding,
         no_evidence_note=no_evidence_note,
     )
-    seen_ids: set[str] = set()
     settings = get_settings()
-    async for chunk in ctx.llm.astream(messages, timeout=settings.ai_request_timeout):
+    async for chunk in ctx.llm.astream(
+        messages,
+        timeout=settings.ai_request_timeout,
+        config={"callbacks": [call_counter]},
+    ):
         # 推理增量 → reasoning 事件（推理型模型才有；无则静默跳过）
         if reasoning := chunk_reasoning(chunk):
             timer.mark_reasoning()
@@ -218,7 +245,7 @@ async def _stream_rag_mode(
             timer.mark_text()
             parts.append(text)
             yield StreamEvent("delta", AiStreamDeltaOut(content=text))
-        accumulate_usage(usage, chunk, seen_ids)
+        accumulate_usage(usage, chunk, usage_ids)
 
 
 async def _stream_tool_mode(
@@ -228,6 +255,10 @@ async def _stream_tool_mode(
     parts: list[str],
     reasoning_parts: list[str],
     usage: dict[str, int],
+    usage_ids: set[str],
+    model_calls: dict[str, int],
+    call_counter: ModelCallCounter,
+    tool_inputs: dict[str, Any],
     timer: TokenTimer,
     collector: StepCollector,
     *,
@@ -244,6 +275,7 @@ async def _stream_tool_mode(
     """
     from langchain.agents import create_agent
 
+    model_calls["n"] += 1
     agent = create_agent(
         ctx.llm,
         tools,
@@ -258,10 +290,13 @@ async def _stream_tool_mode(
     )
     messages = build_messages("", "", ctx.history, ctx.user_input)
     started_tools: set[str] = set()
-    seen_ids: set[str] = set()
 
     # stream_mode="messages"：逐 token 产出 (消息块, 元数据) 二元组
-    async for chunk, _meta in agent.astream({"messages": messages}, stream_mode="messages"):
+    async for chunk, _meta in agent.astream(
+        {"messages": messages},
+        config={"callbacks": [call_counter]},
+        stream_mode="messages",
+    ):
         # 工具执行结果 → tool done（附带结果摘要与该步耗时）
         if isinstance(chunk, ToolMessage):
             step_id = chunk.tool_call_id or chunk.name or "tool"
@@ -294,6 +329,12 @@ async def _stream_tool_mode(
                 continue
             name = call.get("name")
             call_id = call.get("id")
+            args = call.get("args")
+            # 工具参数在流式中是分片字符串，按 call_id 累积；审计时再尝试解析 JSON
+            if call_id and isinstance(args, str):
+                tool_inputs[call_id] = tool_inputs.get(call_id, "") + args
+            elif call_id and args is not None:
+                tool_inputs[call_id] = args
             if name and call_id and call_id not in started_tools:
                 started_tools.add(call_id)
                 capability = tool_capability(name)
@@ -315,10 +356,47 @@ async def _stream_tool_mode(
             timer.mark_text()
             parts.append(text)
             yield StreamEvent("delta", AiStreamDeltaOut(content=text))
-        accumulate_usage(usage, chunk, seen_ids)
+        accumulate_usage(usage, chunk, usage_ids)
 
 
 # ---- 流式主流程 ----
+
+
+def _audit_content(
+    ctx: ChatStreamContext,
+    *,
+    context: str,
+    rewrite: Any | None,
+    hits: list[dict],
+    sources: list[dict],
+    assessment: EvidenceAssessment | None,
+    grounding: bool,
+    no_evidence_note: bool,
+    abstain: bool,
+    steps: list[dict],
+    tool_inputs: dict[str, Any],
+) -> tuple[dict, list[dict] | None]:
+    """构造审计用的提示词/检索/工具快照（与同步路径共用同一套纯函数口径）。"""
+    mode = ctx.content_mode or get_settings().ai_audit_content_mode
+    snapshot = build_prompt_snapshot(
+        mode=mode,
+        system_prompt=compose_system_prompt(
+            system_prompt_of(ctx.config),
+            context,
+            grounding=grounding,
+            no_evidence_note=no_evidence_note,
+        ),
+        history_messages=len(ctx.history),
+        rewrite=rewrite,
+        hits=hits,
+        sources=sources,
+        assessment=assessment,
+        grounding=grounding,
+        no_evidence_note=no_evidence_note,
+        abstained=abstain,
+    )
+    audit_steps = build_audit_steps(steps, tool_inputs, mode=mode)
+    return enforce_snapshot_size(snapshot, audit_steps, mode=mode)
 
 
 async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
@@ -344,6 +422,22 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     reasoning_parts: list[str] = []
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     finish_reason = FINISH_STOP
+    # 审计终态（与 SSE finish_reason 分开：SSE 保持 stop/abstain/error 兼容）
+    audit_status = ChatAuditStatus.SUCCESS
+    audit_reason = ChatAuditFinishReason.STOP
+    audit_error_code: str | None = None
+    audit_error: BaseException | None = None
+    context = ""
+    rewrite = None
+    hits: list[dict] = []
+    sources: list[dict] = []
+    # 本次请求内所有 LLM 调用的消息 ID（用于 model_call_count 与 token 去重）
+    usage_ids: set[str] = set()
+    # 至少发起过一次对话模型调用（网关不返回 usage_metadata 时仍能计数）
+    model_calls = {"n": 0}
+    call_counter = ModelCallCounter()
+    # tool_call_id -> 参数分片/对象（仅审计使用，不改变 SSE / 落库 steps 结构）
+    tool_inputs: dict[str, Any] = {}
     # 证据接地判定（未绑定知识库时保持 None，grounding_out 按「无法判定」处理）
     assessment: EvidenceAssessment | None = None
     abstain = False
@@ -374,14 +468,18 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     yield _emit(
         StreamEvent(
             "meta",
-            AiStreamMetaOut(agent_id=ctx.agent_id, session_id=ctx.conv_id, model=ctx.model_code),
+            AiStreamMetaOut(
+                agent_id=ctx.agent_id,
+                session_id=ctx.conv_id,
+                model=ctx.model_code,
+                request_id=ctx.request_id or None,
+            ),
         )
     )
 
     try:
         # 预检索：只要绑定了知识库就检索（不受"模型是否愿意调工具"影响）
         # kind=retrieval：这是后端主动检索，并非模型发起的工具调用，前端需区别展示
-        context = ""
         if ctx.config.get("knowledge_ids"):
             step_id = uuid4().hex
             # 预检索发生在任何 LLM 调用之前，推理必为空 → 锚点恒为 0
@@ -412,6 +510,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             start = cited["n"]
             cited["n"] += len(hits)
             context = format_context(hits, start)
+            sources = build_sources(hits, start)
             # 拒答时把判定结论写进步骤摘要：前端不解析 grounding 出参也能看懂发生了什么
             summary = f"命中 {len(hits)} 条参考资料"
             if abstain:
@@ -427,7 +526,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                             KNOWLEDGE_TOOL,
                             StepKind.RETRIEVAL.value,
                             summary,
-                            build_sources(hits, start) or None,
+                            sources or None,
                             capability=tool_capability(KNOWLEDGE_TOOL),
                         )
                     ),
@@ -441,6 +540,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             timer.mark_text()
             parts.append(answer)
             finish_reason = FINISH_ABSTAIN
+            audit_reason = ChatAuditFinishReason.ABSTAIN
             yield _emit(StreamEvent("delta", AiStreamDeltaOut(content=answer)))
         elif tools:
             async for event in _stream_tool_mode(
@@ -450,6 +550,10 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 parts,
                 reasoning_parts,
                 usage,
+                usage_ids,
+                model_calls,
+                call_counter,
+                tool_inputs,
                 timer,
                 collector,
                 grounding=grounding,
@@ -463,6 +567,9 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 parts,
                 reasoning_parts,
                 usage,
+                usage_ids,
+                model_calls,
+                call_counter,
                 timer,
                 grounding=grounding,
                 no_evidence_note=no_evidence_note,
@@ -475,9 +582,27 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
         #      否则会报「async generator ignored GeneratorExit」）。
         # 本分支不推任何事件，对外协议不变；两条路径的差异只在发起方（取消 vs 关闭）。
         finish_reason = FINISH_CANCELLED
+        audit_status = ChatAuditStatus.CANCELLED
+        audit_reason = ChatAuditFinishReason.CANCELLED
+        audit_error_code = ChatAuditErrorCode.CLIENT_CANCELLED
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转 error 事件
-        logger.exception("AI 流式对话失败 agent_id={} model={}", ctx.agent_id, ctx.model_code)
+        audit_status, audit_reason, audit_error_code = classify_exception(exc)
+        audit_error = exc
+        logger.bind(
+            event="ai_chat.error",
+            request_id=ctx.request_id,
+            trace_id=ctx.trace_id,
+            conversation_id=ctx.conv_id,
+            agent_id=ctx.agent_id,
+            model=ctx.model_code,
+            error_code=audit_error_code,
+        ).exception(
+            "AI 流式对话失败 rid={} agent_id={} model={}",
+            ctx.request_id,
+            ctx.agent_id,
+            ctx.model_code,
+        )
         finish_reason = FINISH_ERROR
         yield _emit(
             StreamEvent("error", AiStreamErrorOut(code=500, message=f"模型调用失败: {exc}"))
@@ -487,24 +612,128 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
         with anyio.CancelScope(shield=True):
             # 先冻结计时，保证落库值与 done 事件取值完全一致
             timer.freeze()
-            message_id = await _save_reply(
-                ctx.conv_id,
-                "".join(parts),
-                "".join(reasoning_parts),
-                timer.thinking_ms,
-                timer.ttft_ms,
-                collector.dump(),
+            timeout_s = get_settings().ai_audit_finish_timeout_ms / 1000
+            # 总预算均分给三个收尾操作，避免一个慢操作把审计饿死
+            step_timeout_s = max(0.1, timeout_s / 3)
+
+            final_answer = "".join(parts)
+            final_reasoning = "".join(reasoning_parts)
+            latency_ms = round((time.perf_counter() - ctx.started_at) * 1000)
+            model_call_count = max(
+                model_calls["n"], call_counter.calls, len(usage_ids)
             )
+            audit_hit_count = count_retrieval_hits(hits, collector.steps)
+
+            # 收尾操作逐个隔离：任一失败/超时都不能跳过后续必要步骤
+            message_id: UUID | None = None
+            try:
+                with anyio.fail_after(step_timeout_s):
+                    message_id = await _save_reply(
+                        ctx.conv_id,
+                        final_answer,
+                        final_reasoning,
+                        timer.thinking_ms,
+                        timer.ttft_ms,
+                        collector.dump(),
+                    )
+            except Exception:  # noqa: BLE001 - 落库失败不影响流式结果
+                logger.exception("AI 流式回复落库失败或超时 conversation={}", ctx.conv_id)
+
             # 用量独立落库：即使无会话 / 无正文也要记录，故不放进 _save_reply 的守卫分支
-            await _record_usage(
-                ctx,
-                usage,
-                message_id=message_id,
-                latency_ms=round((time.perf_counter() - ctx.started_at) * 1000),
-                # 只有「正常完成」与「证据不足拒答」算成功；业务异常与客户端取消都记失败（正向判断，
-                # 新增结束原因时默认归为失败，避免静默把中断算成成功）
-                status=1 if finish_reason in (FINISH_STOP, FINISH_ABSTAIN) else 0,
+            usage_record_id: UUID | None = None
+            try:
+                with anyio.fail_after(step_timeout_s):
+                    usage_record_id = await _record_usage(
+                        ctx,
+                        usage,
+                        message_id=message_id,
+                        latency_ms=latency_ms,
+                        # 只有「正常完成」与「证据不足拒答」算成功；业务异常与客户端取消都记失败
+                        status=1 if finish_reason in (FINISH_STOP, FINISH_ABSTAIN) else 0,
+                    )
+            except Exception:  # noqa: BLE001 - 旁路能力
+                logger.exception("AI 用量落库失败或超时 agent_id={}", ctx.agent_id)
+
+            if get_settings().ai_audit_enabled:
+                try:
+                    with anyio.fail_after(step_timeout_s):
+                        audit = ChatAuditPayload.from_context(ctx)
+                        snapshot, audit_steps = _audit_content(
+                            ctx,
+                            context=context,
+                            rewrite=rewrite,
+                            hits=hits,
+                            sources=sources,
+                            assessment=assessment,
+                            grounding=grounding,
+                            no_evidence_note=no_evidence_note,
+                            abstain=abstain,
+                            steps=collector.steps,
+                            tool_inputs=tool_inputs,
+                        )
+                        audit.apply_result(
+                            status=audit_status,
+                            finish_reason=audit_reason,
+                            error_code=audit_error_code,
+                            error_msg=str(audit_error) if audit_error else None,
+                            latency_ms=latency_ms,
+                            ttft_ms=timer.ttft_ms,
+                            thinking_ms=timer.thinking_ms,
+                            model_call_count=model_call_count,
+                            tool_count=sum(
+                                1
+                                for step in collector.steps
+                                if step.get("kind") == StepKind.TOOL.value
+                            ),
+                            hit_count=audit_hit_count,
+                            answer=final_answer,
+                            reasoning=final_reasoning,
+                            prompt_snapshot=snapshot,
+                            steps=audit_steps,
+                            assistant_message_id=message_id,
+                            usage_record_id=usage_record_id,
+                        )
+                        await finish_turn(audit)
+                except Exception:  # noqa: BLE001 - 审计是旁路能力
+                    logger.exception("AI 审计收尾失败 request_id={}", ctx.request_id)
+
+            logger.bind(
+                event="ai_chat.end",
+                request_id=ctx.request_id,
+                trace_id=ctx.trace_id,
+                conversation_id=ctx.conv_id,
+                agent_id=ctx.agent_id,
+                model=ctx.model_code,
+                status=audit_status,
+                finish_reason=audit_reason,
+                latency_ms=latency_ms,
+                ttft_ms=timer.ttft_ms,
+                thinking_ms=timer.thinking_ms,
+                hit_count=audit_hit_count,
+                tool_count=sum(
+                    1
+                    for step in collector.steps
+                    if step.get("kind") == StepKind.TOOL.value
+                ),
+                model_call_count=model_call_count,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+                answer_len=len(final_answer),
+            ).info(
+                "AI 流式对话结束 rid={} status={} finish={} latency_ms={}",
+                ctx.request_id,
+                audit_status,
+                audit_reason,
+                latency_ms,
             )
+            if finish_reason == FINISH_STOP and not final_answer:
+                logger.bind(
+                    event="ai_chat.empty_answer",
+                    request_id=ctx.request_id,
+                    trace_id=ctx.trace_id,
+                    conversation_id=ctx.conv_id,
+                ).warning("AI 流式对话正常结束但正文为空 rid={}", ctx.request_id)
             await close_llm(ctx.llm)
             await close_llm(ctx.rewrite_llm)
 
