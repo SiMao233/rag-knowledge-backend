@@ -38,12 +38,6 @@ class KnowledgeBaseRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, KnowledgeBase)
 
-    # 根据主键 ID 查询知识库
-    async def get_by_id(self, knowledge_base_id: UUID) -> KnowledgeBase | None:
-        stmt = select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 按主键批量查询知识库（RAG 回查知识库名，避免逐条查询）
     async def list_by_ids(self, knowledge_base_ids: list[UUID]) -> list[KnowledgeBase]:
         if not knowledge_base_ids:
@@ -104,12 +98,6 @@ class DocumentRepository(BaseRepository):
 
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, KnowledgeDocument)
-
-    # 根据主键 ID 查询文档
-    async def get_by_id(self, document_id: UUID) -> KnowledgeDocument | None:
-        stmt = select(KnowledgeDocument).where(KnowledgeDocument.id == document_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
 
     # 按主键批量查询文档（RAG 来源回查文档名 / 源文件 ID，避免逐条查询）
     async def list_by_ids(self, document_ids: list[UUID]) -> list[KnowledgeDocument]:
@@ -274,14 +262,3 @@ class ChunkRepository(BaseRepository):
             KnowledgeChunk.__table__.delete().where(KnowledgeChunk.document_id == document_id)
         )
         await self.db.commit()
-
-    # 删除某知识库的全部切分块（删除知识库时用）
-    async def delete_by_knowledge_base(self, knowledge_base_id: UUID) -> None:
-        stmt = select(KnowledgeChunk.id).where(KnowledgeChunk.knowledge_base_id == knowledge_base_id)
-        ids = list((await self.db.execute(stmt)).scalars().all())
-        if ids:
-            await self.db.execute(
-                KnowledgeChunk.__table__.delete().where(KnowledgeChunk.id.in_(ids))
-            )
-            await self.db.commit()
-

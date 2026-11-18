@@ -18,12 +18,6 @@ class OrganizationRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, Organization)
 
-    # 根据主键 ID 查询组织
-    async def get_by_id(self, org_id: UUID) -> Organization | None:
-        stmt = select(Organization).where(Organization.id == org_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 根据业务编码查询（唯一性校验，可排除自身）
     async def get_by_code(self, code: str, exclude_id: UUID | None = None) -> Organization | None:
         stmt = select(Organization).where(Organization.code == code)

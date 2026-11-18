@@ -2,10 +2,10 @@
 
 from uuid import UUID
 
-from pydantic import Field, field_serializer
+from pydantic import Field
 
 from app.common.enums import CapabilityCode
-from app.common.schema import ApiInModel, ApiOutModel
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID
 from app.modules.ai.rag.grounding import AiGroundingOut
 from app.modules.ai.steps import AiSourceOut, AiStepOut, StepKind
 
@@ -22,7 +22,7 @@ class AiChatRequest(ApiInModel):
 class AiChatOut(ApiOutModel):
     """Agent 对话出参。"""
 
-    agent_id: UUID
+    agent_id: HexUUID
     reply: str = Field(default="", description="模型回复内容")
     reasoning: str = Field(default="", description="模型推理内容（思维链，推理型模型才有）")
     # 工具 / 检索步骤（与历史出参 MessageOut.steps 同构，便于刷新后一致展示）
@@ -45,15 +45,9 @@ class AiChatOut(ApiOutModel):
     async_: bool = Field(default=False, alias="async", description="是否异步受理")
     run_id: str = Field(default="", description="运行 ID（异步时返回，用于查询结果）")
     # 会话 ID（多轮记忆时返回，前端可保存用于后续对话）
-    session_id: UUID | None = Field(default=None, description="会话 ID（多轮记忆时返回）")
+    session_id: HexUUID | None = Field(default=None, description="会话 ID（多轮记忆时返回）")
 
     model_config = {"populate_by_name": True}
-
-    @field_serializer("agent_id", "session_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 # ---- SSE 流式对话事件载荷（配合 chat/api.py 的 /ai/chat 流式端点）----
 
@@ -72,15 +66,9 @@ class AiStreamEventOut(ApiOutModel):
 class AiStreamMetaOut(AiStreamEventOut):
     """`meta` 事件（首帧）：会话与模型元信息，前端可立即拿到会话 ID。"""
 
-    agent_id: UUID
-    session_id: UUID | None = Field(default=None, description="会话 ID（新建时返回）")
+    agent_id: HexUUID
+    session_id: HexUUID | None = Field(default=None, description="会话 ID（新建时返回）")
     model: str = Field(default="", description="实际使用的模型标识")
-
-    @field_serializer("agent_id", "session_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class AiStreamDeltaOut(AiStreamEventOut):
     """`delta` 事件：模型增量文本，前端按顺序拼接即为完整回复。"""
@@ -151,7 +139,7 @@ class AiStreamDoneOut(AiStreamEventOut):
     与刷新后 `GET /messages` 的 `steps` 由同一纯函数生成，两者完全一致。
     """
 
-    session_id: UUID | None = Field(default=None, description="会话 ID")
+    session_id: HexUUID | None = Field(default=None, description="会话 ID")
     content: str = Field(default="", description="完整回复内容")
     reasoning: str = Field(default="", description="完整推理内容（可选，推理型模型才有）")
     steps: list[AiStepOut] = Field(
@@ -173,8 +161,3 @@ class AiStreamDoneOut(AiStreamEventOut):
     grounding: AiGroundingOut | None = Field(
         default=None, description="证据接地与引用审计（rag_grounding_enabled 关闭时为 null）"
     )
-
-    @field_serializer("session_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None

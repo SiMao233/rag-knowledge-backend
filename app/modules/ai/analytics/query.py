@@ -273,12 +273,7 @@ async def resolve_scope(db: AsyncSession, user_id: UUID | None) -> UUID | None:
     from app.modules.usage.codes import PermissionCode as UsagePermissionCode
 
     repo = PermissionRepository(db)
-    if await repo.is_superuser(user_id):
-        return None
-    codes = await repo.get_user_permission_codes(user_id)
-    if UsagePermissionCode.USAGE_STAT_ALL in codes:
-        return None
-    return user_id
+    return await repo.resolve_data_scope(user_id, UsagePermissionCode.USAGE_STAT_ALL)
 
 
 def format_value(metric: MetricSpec, value: Any) -> str:

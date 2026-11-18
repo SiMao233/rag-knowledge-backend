@@ -3,9 +3,9 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 from app.modules.system.permission.schema import PermissionOut
 
 
@@ -34,7 +34,7 @@ class RoleOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     code: str
     name: str
     description: str | None = None
@@ -43,11 +43,6 @@ class RoleOut(ApiOutModel):
     permissions: list[PermissionOut] = Field(default_factory=list)
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
 
 class RolePermissionsReq(ApiInModel):
     """给角色分配权限的入参（全量覆盖式）。"""

@@ -46,12 +46,14 @@ from app.modules.ai.rag.evaluation import (  # noqa: E402
     DEFAULT_DATASET_PATH,
     EvalReport,
     load_golden_file,
+    threshold_to_metric,
+)
+from app.modules.ai.rag.evaluation_render import (  # noqa: E402
     parse_review_markdown,
     render_diff,
     render_review_markdown,
     render_summary,
     summarize_review,
-    threshold_to_metric,
 )
 
 RUNS_DIR = PROJECT_ROOT / "evals" / "runs"

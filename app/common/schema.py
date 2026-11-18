@@ -1,6 +1,7 @@
 """公共 Pydantic 模型基类。"""
 from datetime import UTC, datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import AliasGenerator, BaseModel, ConfigDict, PlainSerializer
 from pydantic.alias_generators import to_camel
@@ -22,6 +23,14 @@ def _format_utc_iso(dt: datetime) -> str:
 UtcDateTime = Annotated[
     datetime, PlainSerializer(_format_utc_iso, return_type=str, when_used="json")
 ]
+
+
+def _format_hex_uuid(value: UUID) -> str:
+    """UUID 统一输出为不带连字符的 32 位十六进制字符串。"""
+    return value.hex
+
+
+HexUUID = Annotated[UUID, PlainSerializer(_format_hex_uuid, return_type=str)]
 
 
 class ApiOutModel(BaseModel):

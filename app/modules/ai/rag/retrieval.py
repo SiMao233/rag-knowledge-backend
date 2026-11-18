@@ -111,11 +111,6 @@ async def retrieve_hits(
     return hits
 
 
-async def retrieve_context(db: AsyncSession, config: dict, query: str) -> str:
-    """检索并拼装「参考资料」文本；无命中返回空串。"""
-    return format_context(await retrieve_hits(db, config, query))
-
-
 def format_context(hits: list[dict], start: int = 0) -> str:
     """把命中片段拼装成「参考资料」文本（编号 + 文档名 + 内容）；无命中返回空串。
 

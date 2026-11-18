@@ -31,6 +31,11 @@ def test_parse_txt_normalizes_crlf() -> None:
     assert [b.text for b in blocks] == ["第一段。", "第二段。"]
 
 
+def test_parse_txt_falls_back_to_gb18030() -> None:
+    blocks = parse_document("中文内容".encode("gbk"), "txt")
+    assert [b.text for b in blocks] == ["中文内容"]
+
+
 def test_parse_empty_text_yields_no_blocks() -> None:
     assert parse_document(b"   \n\n  \n", "txt") == []
 

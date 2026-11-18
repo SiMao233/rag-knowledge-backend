@@ -28,7 +28,8 @@ RAG_EVAL_ANSWERS=1 .venv/bin/pytest tests/rag/ -q     # ③ 答案层评测（�
 | `evals/baselines/*.json` | **基线**（跨会话/跨机器对比用） | ✅ 提交 |
 | `evals/runs/*.json` | 每次运行的完整报告（含逐题命中明细） | ❌ gitignore |
 
-代码分工：`app/modules/ai/rag/evaluation.py`（**纯函数**：数据集模型 / 指标 / 报告 / 对比 / 复核表）、
+代码分工：`app/modules/ai/rag/evaluation.py`（**纯函数**：数据集模型 / 指标 / 报告 / 对比）、
+`app/modules/ai/rag/evaluation_render.py`（报告渲染 / 人工复核表）、
 `app/modules/ai/rag/eval_runner.py`（**唯一含 I/O**：开会话、调检索链路、可选调用模型）、
 `scripts/rag_eval.py`（CLI）。**全程只读**：不写库、不改索引、不落会话/消息/用量。
 

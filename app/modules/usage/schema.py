@@ -13,7 +13,7 @@ from uuid import UUID
 from pydantic import Field, field_serializer
 
 from app.common.enums import TrendGranularity, UsageCallType, UsageDimension
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 # ---- 请求 ----
@@ -55,18 +55,18 @@ class UsageTrendQuery(ApiInModel):
 class UsageRecordOut(ApiOutModel):
     """用量明细出参。"""
 
-    id: UUID
-    user_id: UUID | None = None
+    id: HexUUID
+    user_id: HexUUID | None = None
     username: str | None = None
-    agent_id: UUID | None = None
+    agent_id: HexUUID | None = None
     agent_name: str | None = None
-    organization_id: UUID | None = None
-    model_instance_id: UUID | None = None
-    provider_id: UUID | None = None
+    organization_id: HexUUID | None = None
+    model_instance_id: HexUUID | None = None
+    provider_id: HexUUID | None = None
     provider_code: str | None = None
     model_code: str | None = None
-    conversation_id: UUID | None = None
-    message_id: UUID | None = None
+    conversation_id: HexUUID | None = None
+    message_id: HexUUID | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
@@ -80,20 +80,6 @@ class UsageRecordOut(ApiOutModel):
     usage_date: date
     create_time: UtcDateTime
 
-    @field_serializer(
-        "id",
-        "user_id",
-        "agent_id",
-        "organization_id",
-        "model_instance_id",
-        "provider_id",
-        "conversation_id",
-        "message_id",
-    )
-    def _serialize_uuid(self, value: UUID | None) -> str | None:
-        """UUID 输出为不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
     @field_serializer("input_price", "output_price", "total_cost")
     def _serialize_decimal(self, value: Decimal | None) -> str | None:
         """金额输出为字符串，避免 JSON 浮点精度问题。"""
@@ -103,7 +89,7 @@ class UsageRecordOut(ApiOutModel):
 class UsageSummaryItemOut(ApiOutModel):
     """汇总项（按某个维度分组后的一组指标）。"""
 
-    dimension_id: UUID | None = None
+    dimension_id: HexUUID | None = None
     dimension_name: str | None = None
     calls: int = 0
     input_tokens: int = 0
@@ -111,10 +97,6 @@ class UsageSummaryItemOut(ApiOutModel):
     total_tokens: int = 0
     total_cost: Decimal = Decimal(0)
     error_count: int = 0
-
-    @field_serializer("dimension_id")
-    def _serialize_dimension_id(self, value: UUID | None) -> str | None:
-        return value.hex if value else None
 
     @field_serializer("total_cost")
     def _serialize_cost(self, value: Decimal) -> str:

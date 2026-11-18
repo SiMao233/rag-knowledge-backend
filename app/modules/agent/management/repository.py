@@ -18,12 +18,6 @@ class AgentRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, Agent)
 
-    # 根据主键 ID 查询 Agent
-    async def get_by_id(self, agent_id: UUID) -> Agent | None:
-        stmt = select(Agent).where(Agent.id == agent_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 根据业务编码查询（唯一性校验，可排除自身）
     async def get_by_code(self, code: str, exclude_id: UUID | None = None) -> Agent | None:
         stmt = select(Agent).where(Agent.code == code)
@@ -86,17 +80,6 @@ class AgentVersionRepository(BaseRepository):
         )
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
-
-    # 查询某 Agent 的最新版本（按创建时间倒序）
-    async def get_latest(self, agent_id: UUID) -> AgentVersion | None:
-        stmt = (
-            select(AgentVersion)
-            .where(AgentVersion.agent_id == agent_id)
-            .order_by(AgentVersion.create_time.desc())
-            .limit(1)
-        )
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
 
     # 查询指定版本号（运行时读取线上配置快照用）
     async def get_by_version(self, agent_id: UUID, version: str) -> AgentVersion | None:

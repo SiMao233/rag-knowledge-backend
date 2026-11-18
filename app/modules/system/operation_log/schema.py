@@ -1,10 +1,8 @@
 """系统操作日志 Pydantic Schema：请求 / 响应模型。"""
 
-from uuid import UUID
+from pydantic import ConfigDict, Field
 
-from pydantic import ConfigDict, Field, field_serializer
-
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class OperationLogOut(ApiOutModel):
@@ -12,30 +10,19 @@ class OperationLogOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    user_id: UUID | None = None
+    id: HexUUID
+    user_id: HexUUID | None = None
     username: str | None = None
     module: str
     action: str
     method: str | None = None
     path: str | None = None
-    target_id: UUID | None = None
+    target_id: HexUUID | None = None
     detail: str | None = None
     ip: str | None = None
     status: int
     error_msg: str | None = None
     create_time: UtcDateTime
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
-    @field_serializer("user_id", "target_id")
-    def serialize_optional_uuid(self, value: UUID | None) -> str | None:
-        """可空 UUID 同样输出 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class OperationLogQuery(ApiInModel):
     """操作日志多条件查询（POST body）。"""

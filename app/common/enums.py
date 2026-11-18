@@ -12,13 +12,6 @@ class BaseEnum(StrEnum):
         return [item.value for item in cls]
 
 
-class CommonStatus(BaseEnum):
-    """通用启用 / 禁用状态。"""
-
-    ENABLED = "enabled"
-    DISABLED = "disabled"
-
-
 class FileBizType(BaseEnum):
     """文件业务类型：标记文件归属的业务场景（通用 file 模块复用）。
 

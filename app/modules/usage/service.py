@@ -139,12 +139,7 @@ class UsageService:
         from app.modules.system.permission.repository import PermissionRepository
 
         repo = PermissionRepository(self.db)
-        if await repo.is_superuser(user_id):
-            return None
-        codes = await repo.get_user_permission_codes(user_id)
-        if PermissionCode.USAGE_STAT_ALL in codes:
-            return None
-        return user_id
+        return await repo.resolve_data_scope(user_id, PermissionCode.USAGE_STAT_ALL)
 
     # ---- 明细 ----
     async def list_records(

@@ -59,11 +59,9 @@ business-backend/
 │   │   ├── agent/               # management（Agent 与版本）/ model（供应商与实例）
 │   │   ├── ai/                  # 对话 chat / 会话 conversation / 检索与接地（详见「AI 与 RAG 能力」）
 │   │   └── usage/               # 用量统计（个人端 + 管理端）
-│   ├── middleware/              # authentication（JWT 鉴权）/ permission（权限码）/ access_log
-│   │                            #   ⚠️ AuthenticationMiddleware、PermissionMiddleware 为骨架未启用
+│   ├── middleware/              # access_log / authentication（JWT 鉴权）/ permission（权限码）
 │   ├── common/                  # 统一响应、分页、枚举、仓库基类、camelCase 入出参基类
 │   ├── tasks/                   # ARQ 后台任务（worker.py + README）
-│   └── utils/                   # 通用工具
 ├── migrations/                  # Alembic 迁移脚本（async env）
 ├── scripts/                     # RAG 运维脚本（索引对账 / 重索引 / 改写 A-B / 评测 CLI）
 ├── tests/                       # pytest 测试（含 tests/rag/ 评测框架）
@@ -202,7 +200,6 @@ flowchart LR
 | 任务 | 触发方式 | 说明 |
 |---|---|---|
 | `process_document` | 文档上传 / 重试接口入队 | 解析 → 结构感知切分 → 向量化 → Qdrant/MySQL 双写 |
-| `run_agent_chat` | Agent 后台运行接口入队 | 后台执行 Agent 对话 |
 
 - 入口：`app/tasks/worker.py` 的 `WorkerSettings`（`max_jobs=10`、`job_timeout=300`）
 - 启动：`uv run arq app.tasks.worker.WorkerSettings`

@@ -1,9 +1,8 @@
 """AI 对话 Service 层：Agent 装载校验、模型构造与会话编排。
 
 职责（本模块只负责「怎么问模型」的编排，不处理 SSE 字节流）：
-- `chat()`：同步执行一次对话（Agent 测试运行 / ARQ 后台任务复用）；
+- `chat()`：同步执行一次对话（Agent 测试运行复用）；
 - `prepare_chat()`：流式对话预检（必须在 HTTP 响应开始前完成，失败仍可返回 JSON 错误体）；
-- `chat_task()`：ARQ 后台任务入口。
 
 知识库检索策略：**只要 config.knowledge_ids 非空就先检索**（两种模式一致）。
 工具模式下检索本可由模型自主决定，但模型经常不调工具就直接回答，导致「配了知识库却没检索」，
@@ -53,6 +52,7 @@ from app.modules.ai.chat.runtime import (
     KNOWLEDGE_TOOL,
     ChatStreamContext,
     LlmRuntime,
+    close_llm,
 )
 from app.modules.ai.chat.schema import AiChatOut
 from app.modules.ai.chat.stream import persist_usage
@@ -99,7 +99,7 @@ class AiChatService:
         """同步执行 Agent 对话：加载配置 → 按 config.tools 走智能体（工具调用）或纯 RAG → 调用模型 → 返回回复。
 
         - 有 user_id 时自动落库会话（传 session_id 复用，否则新建）；
-        - 无 user_id（后台任务）不落库；
+        - 无 user_id（测试运行）不落库；
         - 证据不足且未配置非知识库工具时直接拒答（固定文案，**不调用 LLM**），
           与流式路径共用 `grounding.py` 的同一套判定。
         """
@@ -127,6 +127,29 @@ class AiChatService:
         no_evidence_note = False
         finish_reason = FINISH_STOP
         grounding = grounding_prompt_enabled(config)
+
+        async def _record_usage(status: int, message_id: UUID | None = None) -> None:
+            await persist_usage(
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+                user_id=user_id,
+                agent_id=agent_id,
+                agent_name=agent.name,
+                organization_id=agent.organization_id,
+                model_instance_id=runtime.model_instance_id,
+                provider_id=runtime.provider_id,
+                provider_code=runtime.provider_code,
+                model_code=model_code,
+                conversation_id=conv_id,
+                message_id=message_id,
+                input_price=runtime.input_price,
+                output_price=runtime.output_price,
+                call_type=UsageCallType.TOOL.value if tools else UsageCallType.CHAT.value,
+                latency_ms=round((time.perf_counter() - started_at) * 1000),
+                status=status,
+            )
+
         try:
             # 预检索：与流式路径保持一致 —— 只要绑定知识库就先检索并注入参考资料，
             # 避免工具模式下模型不调工具就"没检索直接答"；同时记录一条 retrieval 步骤。
@@ -217,7 +240,11 @@ class AiChatService:
                 accumulate_usage(usage, response, seen_usage_ids)
         except Exception as exc:  # noqa: BLE001 - 统一转业务错误
             logger.exception("LLM 调用失败 agent_id={} model={}", agent_id, model_code)
+            await _record_usage(status=0)
             raise BizError(f"模型调用失败: {exc}") from exc
+        finally:
+            await close_llm(runtime.llm)
+            await close_llm(runtime.rewrite_llm)
 
         # 落库 assistant 回复（同步路径拿不到「首 token」时刻，两个耗时字段留空）
         message_id: UUID | None = None
@@ -228,25 +255,7 @@ class AiChatService:
             message_id = message.id if message else None
 
         # 落库用量：无 user_id / 无会话的测试运行也计入（维度字段留空）
-        await persist_usage(
-            input_tokens=usage["input_tokens"],
-            output_tokens=usage["output_tokens"],
-            total_tokens=usage["total_tokens"],
-            user_id=user_id,
-            agent_id=agent_id,
-            agent_name=agent.name,
-            organization_id=agent.organization_id,
-            model_instance_id=runtime.model_instance_id,
-            provider_id=runtime.provider_id,
-            provider_code=runtime.provider_code,
-            model_code=model_code,
-            conversation_id=conv_id,
-            message_id=message_id,
-            input_price=runtime.input_price,
-            output_price=runtime.output_price,
-            call_type=UsageCallType.TOOL.value if tools else UsageCallType.CHAT.value,
-            latency_ms=round((time.perf_counter() - started_at) * 1000),
-        )
+        await _record_usage(status=1, message_id=message_id)
 
         logger.info(
             "AI chat done agent_id={} model={} user_id={} session={}",
@@ -310,27 +319,6 @@ class AiChatService:
             rewrite_llm=runtime.rewrite_llm,
         )
 
-    # ---- ARQ 任务入口（异步）----
-    @staticmethod
-    async def chat_task(
-        agent_id: str,
-        user_input: str,
-        user_id: str | None = None,
-        session_id: str | None = None,
-    ) -> dict:
-        """ARQ 后台任务：独立会话执行对话，返回结果 dict（供 worker 序列化）。"""
-        from app.core.database import AsyncSessionLocal
-
-        async with AsyncSessionLocal() as db:
-            service = AiChatService(db)
-            out = await service.chat(
-                UUID(agent_id),
-                user_input,
-                UUID(user_id) if user_id else None,
-                UUID(session_id) if session_id else None,
-            )
-            return out.model_dump(by_alias=True)
-
     # ---- 内部：加载 / 校验 ----
     async def _load_agent_config(self, agent_id: UUID) -> tuple[Agent, dict]:
         """加载 Agent 并校验可运行，返回 (agent, 当前版本配置快照)。"""
@@ -357,7 +345,7 @@ class AiChatService:
         user_id: UUID | None,
         session_id: UUID | None,
     ) -> tuple[UUID | None, list[tuple[str, str]]]:
-        """解析会话与多轮历史：有 user_id 时落库（复用/新建），无 user_id（后台任务）不落库。"""
+        """解析会话与多轮历史：有 user_id 时落库（复用/新建），无 user_id（测试运行）不落库。"""
         if user_id is None:
             return session_id, []
         return await self.conv_service.resolve_for_chat(

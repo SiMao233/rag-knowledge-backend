@@ -8,7 +8,6 @@
 | 任务 | 入队方 | 说明 |
 | --- | --- | --- |
 | `process_document` | `knowledge/service.py`（上传 / 重试接口） | 解析 → 结构感知切分 → embedding → Qdrant / MySQL 双写 |
-| `run_agent_chat` | `ai/chat/service.py` | 后台执行 Agent 对话 |
 
 ## 启动
 

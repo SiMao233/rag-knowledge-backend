@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+# 导入所有 ORM 模型，确保它们注册到 SQLAlchemy registry
+import app.models  # noqa: F401
 from app.common.response import ApiResponse, success
 from app.core.config import get_settings
 from app.core.database import dispose_engine
@@ -17,10 +19,6 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.redis import close_redis
 from app.middleware.access_log import AccessLogMiddleware
-
-# 导入所有 ORM 模型，确保它们注册到 SQLAlchemy registry（否则字符串关系如 "User" 解析不到）
-import app.models  # noqa: F401
-
 from app.modules import build_api_router
 
 settings = get_settings()
@@ -38,6 +36,10 @@ async def lifespan(app: FastAPI):
     yield
     await dispose_engine()
     await close_redis()
+    from app.modules.ai.rag.vector import get_qdrant_client
+
+    if get_qdrant_client.cache_info().currsize:
+        await get_qdrant_client().close()
 
 
 def create_app() -> FastAPI:

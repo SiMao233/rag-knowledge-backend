@@ -53,6 +53,7 @@ from app.modules.ai.chat.runtime import (
     StepCollector,
     StreamEvent,
     TokenTimer,
+    close_llm,
 )
 from app.modules.ai.chat.schema import (
     AiStreamDeltaOut,
@@ -504,6 +505,8 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 # 新增结束原因时默认归为失败，避免静默把中断算成成功）
                 status=1 if finish_reason in (FINISH_STOP, FINISH_ABSTAIN) else 0,
             )
+            await close_llm(ctx.llm)
+            await close_llm(ctx.rewrite_llm)
 
     reasoning_text = "".join(reasoning_parts)
     answer_text = "".join(parts)

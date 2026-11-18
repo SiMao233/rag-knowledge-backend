@@ -14,7 +14,8 @@ import json
 import pytest
 
 from app.core.config import get_settings
-from app.modules.ai.rag.evaluation import Category, GoldenFile, render_summary, threshold_to_metric
+from app.modules.ai.rag.evaluation import Category, GoldenFile, threshold_to_metric
+from app.modules.ai.rag.evaluation_render import render_summary
 from app.modules.ai.rag.grounding import EvidenceReason
 
 pytestmark = pytest.mark.rag_eval

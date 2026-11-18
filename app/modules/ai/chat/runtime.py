@@ -17,8 +17,20 @@ from typing import Any
 from uuid import UUID
 
 from langchain_openai import ChatOpenAI
+from loguru import logger
 
 from app.common.enums import CapabilityCode
+
+
+async def close_llm(llm: Any | None) -> None:
+    """关闭 ChatOpenAI 的底层 HTTP 客户端（fake/None 安全跳过）。"""
+    client = getattr(llm, "root_async_client", None)
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception as exc:  # noqa: BLE001 - 清理失败不能覆盖主流程结果
+        logger.warning("LLM 客户端关闭失败 err={!r}", exc)
 
 # ---- 共享常量（stream 与 service 两条路径口径一致）----
 

@@ -49,6 +49,14 @@ class OpenAICompatibleEmbeddings:
         return [d.embedding for d in resp.data]
 
 
+@lru_cache(maxsize=32)
+def _get_embeddings_client(
+    model: str, api_key: str | None, base_url: str | None
+) -> OpenAICompatibleEmbeddings:
+    """按模型/供应商复用 HTTP 连接池，避免每次检索都新建客户端。"""
+    return OpenAICompatibleEmbeddings(model=model, api_key=api_key, base_url=base_url)
+
+
 @lru_cache
 def get_qdrant_client() -> AsyncQdrantClient:
     """获取 Qdrant 异步客户端单例（进程内复用连接）。"""
@@ -195,8 +203,8 @@ async def build_embeddings(
     if instance.status != 1:
         raise BizError("绑定模型实例已停用")
     provider = await provider_repo.get_by_id(instance.provider_id)
-    return OpenAICompatibleEmbeddings(
-        model=instance.code,
-        api_key=provider.api_key if provider else None,
-        base_url=provider.base_url if provider else None,
+    return _get_embeddings_client(
+        instance.code,
+        provider.api_key if provider else None,
+        provider.base_url if provider else None,
     )

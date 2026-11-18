@@ -1,10 +1,8 @@
 """IAM Pydantic Schema：认证请求 / 响应模型。"""
 
-from uuid import UUID
+from pydantic import ConfigDict, Field
 
-from pydantic import ConfigDict, Field, field_serializer
-
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class LoginRequest(ApiInModel):
@@ -25,7 +23,7 @@ class UserInfoOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     username: str
     nickname: str | None = None
     email: str | None = None
@@ -35,12 +33,6 @@ class UserInfoOut(ApiOutModel):
     last_login_ip: str | None = None
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
 
 class TokenOut(ApiOutModel):
     """登录 / 刷新成功后的令牌响应。"""

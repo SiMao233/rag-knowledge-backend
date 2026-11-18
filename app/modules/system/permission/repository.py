@@ -21,12 +21,6 @@ class PermissionRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, Permission)
 
-    # 根据主键 ID 查询权限，未找到返回 None
-    async def get_by_id(self, permission_id: UUID) -> Permission | None:
-        stmt = select(Permission).where(Permission.id == permission_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 根据权限码查询（唯一性校验，可排除自身）
     async def get_by_code(self, code: str, exclude_id: UUID | None = None) -> Permission | None:
         stmt = select(Permission).where(Permission.code == code)
@@ -34,14 +28,6 @@ class PermissionRepository(BaseRepository):
             stmt = stmt.where(Permission.id != exclude_id)
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
-
-    # 按 ID 批量查询权限（分配校验用）
-    async def get_by_ids(self, permission_ids: list[UUID]) -> list[Permission]:
-        if not permission_ids:
-            return []
-        stmt = select(Permission).where(Permission.id.in_(permission_ids))
-        result = await self.db.execute(stmt)
-        return list(result.scalars().all())
 
     # 全量权限列表（树组装 / 父链补全 / 防环校验用）
     # 显式 selectinload children：自引用关系 lazy=selectin 不生效，需在此预加载避免异步懒加载
@@ -90,6 +76,13 @@ class PermissionRepository(BaseRepository):
         stmt = select(User.is_superuser).where(User.id == user_id)
         result = await self.db.execute(stmt)
         return bool(result.scalar_one_or_none())
+
+    async def resolve_data_scope(self, user_id: UUID, global_permission: str) -> UUID | None:
+        """返回 None = 可看全局；否则只能看该用户的数据。"""
+        if await self.is_superuser(user_id):
+            return None
+        codes = await self.get_user_permission_codes(user_id)
+        return None if global_permission in codes else user_id
 
     # 对权限 ID 集合补全其所有祖先（父链），确保权限继承 / 树结构完整
     @staticmethod

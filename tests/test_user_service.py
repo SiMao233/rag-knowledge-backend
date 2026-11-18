@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.exceptions import PermissionDeniedError
 from app.middleware.authentication import UserContext
@@ -34,6 +35,14 @@ def _user(*, status: int = 0, is_superuser: bool = False) -> User:
 
 def _operator() -> UserContext:
     return UserContext(user_id=uuid4(), username="op")
+
+
+def test_email_must_be_valid() -> None:
+    with pytest.raises(ValidationError):
+        UserCreate(username="u", password="123456", email="not-an-email")
+    with pytest.raises(ValidationError):
+        UserUpdate(email="not-an-email")
+    assert str(UserCreate(username="u", password="123456", email="a@example.com").email) == "a@example.com"
 
 
 @pytest.mark.asyncio

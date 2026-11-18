@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import ConfigDict, Field, field_serializer, model_validator
 
 from app.common.enums import AGENT_TYPE_CAPABILITIES, AgentStatus, AgentType, CapabilityCode
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class AgentConfig(ApiInModel):
@@ -102,25 +102,19 @@ class AgentOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     name: str
     code: str
     description: str | None = None
-    icon_id: UUID | None = None
-    model_id: UUID | None = None
-    organization_id: UUID | None = None
+    icon_id: HexUUID | None = None
+    model_id: HexUUID | None = None
+    organization_id: HexUUID | None = None
     config: AgentConfig
     status: AgentStatus
     current_version: str
-    creator_id: UUID | None = None
+    creator_id: HexUUID | None = None
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "icon_id", "model_id", "organization_id", "creator_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class AgentQuery(ApiInModel):
     """Agent 分页查询。"""
@@ -150,20 +144,14 @@ class AgentVersionOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    agent_id: UUID
+    id: HexUUID
+    agent_id: HexUUID
     version: str
     config: AgentConfig
     changelog: str | None = None
     status: str
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "agent_id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
 
 class AgentRunRequest(ApiInModel):
     """触发运行入参。"""

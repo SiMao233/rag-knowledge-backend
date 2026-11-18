@@ -4,6 +4,8 @@
 避免在 Service 层直接拼接 SQL。
 """
 
+from uuid import UUID
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import Base
@@ -19,3 +21,7 @@ class BaseRepository[T: Base]:
     def __init__(self, db: AsyncSession, model: type[T]) -> None:
         self.db = db
         self.model = model
+
+    async def get_by_id(self, entity_id: UUID) -> T | None:
+        """按主键查询；需要 eager load 的仓库可覆盖。"""
+        return await self.db.get(self.model, entity_id)

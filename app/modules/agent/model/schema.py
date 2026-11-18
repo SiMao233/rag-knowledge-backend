@@ -6,7 +6,7 @@ from uuid import UUID
 from pydantic import ConfigDict, Field, field_serializer
 
 from app.common.enums import ModelType
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 # ---- 模型供应商 ----
@@ -34,7 +34,7 @@ class ModelProviderOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     name: str
     code: str
     base_url: str | None = None
@@ -43,12 +43,6 @@ class ModelProviderOut(ApiOutModel):
     status: int
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
 
 class ModelProviderQuery(ApiInModel):
     """模型供应商分页查询。"""
@@ -98,8 +92,8 @@ class ModelInstanceOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    provider_id: UUID
+    id: HexUUID
+    provider_id: HexUUID
     provider_name: str | None = Field(default=None, description="供应商名称（Service 填充）")
     name: str
     code: str
@@ -110,11 +104,6 @@ class ModelInstanceOut(ApiOutModel):
     status: int
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "provider_id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
 
     @field_serializer("input_price", "output_price")
     def serialize_price(self, value: Decimal | None) -> str | None:
@@ -138,13 +127,8 @@ class ModelInstanceOption(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     name: str
     code: str
     model_type: str
     provider_name: str | None = None
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex

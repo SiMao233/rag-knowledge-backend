@@ -6,9 +6,9 @@ type 语义：1=目录 2=菜单 3=按钮。
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer
+from pydantic import ConfigDict, Field
 
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class PermissionCreate(ApiInModel):
@@ -40,28 +40,17 @@ class PermissionOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     code: str
     name: str
     type: int
-    parent_id: UUID | None = None
+    parent_id: HexUUID | None = None
     description: str | None = None
     status: int
     is_builtin: bool = False
     role_count: int = 0
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
-    @field_serializer("parent_id")
-    def serialize_parent_id(self, value: UUID | None) -> str | None:
-        """上级 ID 同样输出不带连字符的 32 位字符串，空则输出 null。"""
-        return value.hex if value else None
-
 
 class PermissionNode(PermissionOut):
     """权限树节点：在平铺字段基础上携带子节点列表。"""

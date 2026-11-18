@@ -112,7 +112,15 @@ def parse_document(data: bytes, ext: str | None) -> list[ParsedBlock]:
 
 def _decode_text(data: bytes) -> str:
     """字节 → 文本（统一换行符，便于后续按行解析）。"""
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = data.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _split_paragraphs(text: str) -> list[str]:

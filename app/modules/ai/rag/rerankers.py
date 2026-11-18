@@ -26,6 +26,7 @@
 （例如换成本地 cross-encoder 时，只需要新增一个类，下游零改动）。
 """
 
+from functools import lru_cache
 from typing import Any, Protocol
 
 from loguru import logger
@@ -179,6 +180,26 @@ class OpenAICompatibleReranker:
         return apply_scores(hits, _extract_results(data), self.score_threshold)
 
 
+@lru_cache(maxsize=32)
+def _get_reranker_client(
+    model: str,
+    api_key: str | None,
+    base_url: str | None,
+    timeout: float,
+    instruct: str,
+    score_threshold: float,
+) -> OpenAICompatibleReranker:
+    """按配置复用 rerank HTTP 客户端，避免每次检索都新建连接池。"""
+    return OpenAICompatibleReranker(
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        instruct=instruct,
+        score_threshold=score_threshold,
+    )
+
+
 async def build_reranker(db: AsyncSession) -> Reranker:
     """按配置构造 Reranker（工厂，也是**唯一的降级判定点**）。
 
@@ -245,13 +266,13 @@ async def _resolve_reranker(db: AsyncSession) -> Reranker:
         )
         return NoopReranker()
 
-    return OpenAICompatibleReranker(
-        model=instance.code,
-        api_key=provider.api_key,
-        base_url=provider.base_url,
-        timeout=settings.rag_rerank_timeout,
-        instruct=settings.rag_rerank_instruct,
-        score_threshold=settings.rag_rerank_score_threshold,
+    return _get_reranker_client(
+        instance.code,
+        provider.api_key,
+        provider.base_url,
+        settings.rag_rerank_timeout,
+        settings.rag_rerank_instruct,
+        settings.rag_rerank_score_threshold,
     )
 
 

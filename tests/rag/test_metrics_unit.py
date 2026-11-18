@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from app.modules.ai.rag.evaluation import (
-    REVIEW_VERDICT_COLUMN,
     Category,
     DatasetError,
     EvalReport,
@@ -31,17 +30,20 @@ from app.modules.ai.rag.evaluation import (
     load_golden_file,
     macro_average,
     parse_golden,
-    parse_review_markdown,
     points_supported_by_context,
     reciprocal_rank,
+    retrieval_scores,
+    source_recall_at_k,
+    threshold_to_metric,
+)
+from app.modules.ai.rag.evaluation_render import (
+    REVIEW_VERDICT_COLUMN,
+    parse_review_markdown,
     render_diff,
     render_markdown_table,
     render_review_markdown,
     render_summary,
-    retrieval_scores,
-    source_recall_at_k,
     summarize_review,
-    threshold_to_metric,
 )
 
 # ---- 夹具与构造助手 ----

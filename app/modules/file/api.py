@@ -16,13 +16,16 @@ from app.common.response import ApiResponse, success
 from app.core.database import get_db
 from app.middleware.authentication import CurrentUserDep, get_current_user
 from app.modules.file.schema import FileOut
-from app.modules.file.service import FileContent, FileService
+from app.modules.file.service import FileContent, FileService, media_type_for_ext
 
 # 注意：router 级依赖必须用 Depends(get_current_user)（函数式），
 # 用 Depends(CurrentUserDep)（Annotated）会在 FastAPI 0.141 下破坏 multipart 表单解析（query.args 报错）。
 router = APIRouter(prefix="/file", tags=["文件管理"], dependencies=[Depends(get_current_user)])
 
 DbDep = Annotated[AsyncSession, Depends(get_db)]
+
+# 可在浏览器里执行脚本的类型：即使请求预览，也强制下载
+_INLINE_UNSAFE_TYPES = {"image/svg+xml", "text/html", "application/xhtml+xml"}
 
 
 # 依赖注入工厂：创建 FileService 实例（绑定数据库会话）
@@ -44,10 +47,15 @@ def _content_disposition(record_name: str, inline: bool) -> str:
 
 def _file_response(content: FileContent, inline: bool) -> Response:
     """根据存储后端返回流式文件响应（本地走 FileResponse，否则回退字节）。"""
-    headers = {"Content-Disposition": _content_disposition(content.record.name, inline)}
+    media_type = media_type_for_ext(content.record.ext)
+    safe_inline = inline and media_type not in _INLINE_UNSAFE_TYPES
+    headers = {
+        "Content-Disposition": _content_disposition(content.record.name, safe_inline),
+        "X-Content-Type-Options": "nosniff",
+    }
     if content.path is not None:
-        return FileResponse(content.path, media_type=content.record.content_type, headers=headers)
-    return Response(content=content.data, media_type=content.record.content_type, headers=headers)
+        return FileResponse(content.path, media_type=media_type, headers=headers)
+    return Response(content=content.data, media_type=media_type, headers=headers)
 
 
 # 上传文件接口：multipart 表单，file 必填，bizType 可选

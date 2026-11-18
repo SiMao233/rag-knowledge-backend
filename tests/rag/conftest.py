@@ -26,8 +26,8 @@ from app.modules.ai.rag.evaluation import (
     EvalReport,
     GoldenFile,
     load_golden_file,
-    render_summary,
 )
+from app.modules.ai.rag.evaluation_render import render_summary
 
 # 会话级缓存（夹具是 function scope，因为 pytest-asyncio 的 loop scope 是 function）
 _PROBE: dict[str, str | None] = {}

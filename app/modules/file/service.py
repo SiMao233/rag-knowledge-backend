@@ -5,6 +5,7 @@
 """
 
 import hashlib
+import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -45,6 +46,11 @@ def extract_ext(filename: str | None) -> str | None:
     return name.rsplit(".", 1)[-1].lower()
 
 
+def media_type_for_ext(ext: str | None) -> str:
+    """服务端按扩展名推导 MIME，不信任客户端上传的 Content-Type。"""
+    return mimetypes.guess_type(f"x.{ext}")[0] if ext else "application/octet-stream"
+
+
 async def _read_limited(file: UploadFile, max_size: int) -> bytes:
     """分块读取上传内容，超过大小上限抛 ValidateError。"""
     chunks: list[bytes] = []
@@ -75,8 +81,8 @@ class FileService:
         biz_type: FileBizType | None = None,
     ) -> FileOut:
         ext = extract_ext(file.filename)
-        if ext and ext not in settings.file_allowed_extensions:
-            raise ValidateError(f"不支持的文件类型: {ext}")
+        if not ext or ext not in settings.file_allowed_extensions:
+            raise ValidateError(f"不支持的文件类型: {ext or '未知'}")
 
         data = await _read_limited(file, settings.file_max_size)
         if not data:
@@ -88,7 +94,7 @@ class FileService:
         record = SysFile(
             name=file.filename or "unnamed",
             storage_key=storage_key,
-            content_type=file.content_type or "application/octet-stream",
+            content_type=media_type_for_ext(ext),
             size=len(data),
             ext=ext,
             sha256=hashlib.sha256(data).hexdigest(),

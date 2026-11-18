@@ -17,12 +17,6 @@ class ConversationRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, AiConversation)
 
-    # 根据主键 ID 查询会话
-    async def get_by_id(self, conversation_id: UUID) -> AiConversation | None:
-        stmt = select(AiConversation).where(AiConversation.id == conversation_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 分页查询会话列表（按用户 + 可选 Agent 筛选，创建时间倒序）
     async def list_page(
         self,

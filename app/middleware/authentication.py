@@ -1,11 +1,10 @@
-"""认证中间件与当前用户依赖。
+"""认证与当前用户依赖。
 
-提供 `UserContext` 结构、中间件骨架与 `get_current_user` 依赖注入点。
+提供 `UserContext` 结构与 `get_current_user` 依赖注入点。
 `get_current_user` 已接入真实 JWT 校验：解析 Authorization 头、校验 access 令牌后
 返回当前用户上下文；失败抛出 `UnauthorizedError`。
 """
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
@@ -14,8 +13,6 @@ import jwt
 from fastapi import Depends, Request
 from loguru import logger
 from redis.asyncio import Redis
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
 
 from app.core.exceptions import UnauthorizedError
 from app.core.redis import get_redis
@@ -35,22 +32,6 @@ class UserContext:
     username: str | None = None
     jti: str | None = None   # 当前 access 令牌的 jti（登出时用于拉黑）
     exp: int | None = None   # 当前 access 令牌过期时间戳（黑名单 TTL 依据）
-
-
-class AuthenticationMiddleware(BaseHTTPMiddleware):  # pragma: no cover - 未启用（改用 get_current_user 依赖）
-    """HTTP 认证中间件骨架（预留）。
-
-    当前直接放行请求；若后续需要全局强制鉴权，可解析 Authorization 头校验 JWT 后
-    将用户写入 `request.state.user`。业务接口鉴权请使用 `CurrentUserDep` 依赖。
-    """
-
-    async def dispatch(
-        self,
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        request.state.user = UserContext()
-        return await call_next(request)
 
 
 async def get_current_user(

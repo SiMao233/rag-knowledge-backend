@@ -2,9 +2,9 @@
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer
+from pydantic import ConfigDict, Field
 
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class OrganizationCreate(ApiInModel):
@@ -33,43 +33,31 @@ class OrganizationOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    parent_id: UUID | None = None
+    id: HexUUID
+    parent_id: HexUUID | None = None
     name: str
     code: str
     description: str | None = None
-    owner_id: UUID | None = None
+    owner_id: HexUUID | None = None
     status: int
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "parent_id", "owner_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class OrganizationNode(ApiOutModel):
     """组织树节点（children 递归）。"""
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    parent_id: UUID | None = None
+    id: HexUUID
+    parent_id: HexUUID | None = None
     name: str
     code: str
     description: str | None = None
-    owner_id: UUID | None = None
+    owner_id: HexUUID | None = None
     status: int
     children: list["OrganizationNode"] = Field(default_factory=list, description="子组织")
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "parent_id", "owner_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class OrganizationQuery(ApiInModel):
     """组织分页查询。"""

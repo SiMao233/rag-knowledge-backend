@@ -17,7 +17,7 @@ import json
 
 import pytest
 
-from app.modules.ai.rag.evaluation import (
+from app.modules.ai.rag.evaluation_render import (
     REVIEW_VERDICT_COLUMN,
     parse_review_markdown,
     render_review_markdown,

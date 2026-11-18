@@ -18,12 +18,6 @@ class ModelProviderRepository(BaseRepository):
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, ModelProvider)
 
-    # 根据主键 ID 查询供应商
-    async def get_by_id(self, provider_id: UUID) -> ModelProvider | None:
-        stmt = select(ModelProvider).where(ModelProvider.id == provider_id)
-        result = await self.db.execute(stmt)
-        return result.scalar_one_or_none()
-
     # 根据业务编码查询（唯一性校验，可排除自身）
     async def get_by_code(self, code: str, exclude_id: UUID | None = None) -> ModelProvider | None:
         stmt = select(ModelProvider).where(ModelProvider.code == code)
@@ -92,23 +86,6 @@ class ModelInstanceRepository(BaseRepository):
             select(ModelInstance)
             .options(selectinload(ModelInstance.provider))
             .where(ModelInstance.provider_id == provider_id, ModelInstance.code == code)
-        )
-        result = await self.db.execute(stmt)
-        return result.scalars().first()
-
-    # 按「供应商 + 模型类型」查询启用实例（配置未指定具体模型时的兜底选择）
-    async def get_by_provider_and_type(
-        self, provider_id: UUID, model_type: str
-    ) -> ModelInstance | None:
-        stmt = (
-            select(ModelInstance)
-            .options(selectinload(ModelInstance.provider))
-            .where(
-                ModelInstance.provider_id == provider_id,
-                ModelInstance.model_type == model_type,
-                ModelInstance.status == 1,
-            )
-            .order_by(ModelInstance.create_time.asc())
         )
         result = await self.db.execute(stmt)
         return result.scalars().first()

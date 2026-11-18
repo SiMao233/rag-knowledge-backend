@@ -33,6 +33,14 @@ def _set(**overrides) -> None:
         setattr(settings, key, value)
 
 
+@pytest.fixture(autouse=True)
+def _clear_reranker_cache():
+    """每个用例使用自己的 fake OpenAI 客户端，避免跨用例复用缓存实例。"""
+    from app.modules.ai.rag import rerankers
+
+    rerankers._get_reranker_client.cache_clear()
+
+
 def _hit(content: str = "正文") -> dict:
     """构造一个检索 hit（形状与 retrievers.py 的产出一致）。"""
     return {

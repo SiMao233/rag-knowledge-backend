@@ -2,9 +2,9 @@
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer
+from pydantic import ConfigDict, Field
 
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 from app.modules.ai.steps import AiStepOut
 
 
@@ -20,19 +20,13 @@ class ConversationOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    agent_id: UUID
-    user_id: UUID | None = None
+    id: HexUUID
+    agent_id: HexUUID
+    user_id: HexUUID | None = None
     title: str
     status: str
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "agent_id", "user_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class ConversationQuery(ApiInModel):
     """会话分页查询。"""
@@ -47,8 +41,8 @@ class MessageOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    conversation_id: UUID
+    id: HexUUID
+    conversation_id: HexUUID
     role: str
     content: str
     reasoning: str | None = None
@@ -59,8 +53,3 @@ class MessageOut(ApiOutModel):
     thinking_ms: int | None = None
     ttft_ms: int | None = None
     create_time: UtcDateTime
-
-    @field_serializer("id", "conversation_id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex

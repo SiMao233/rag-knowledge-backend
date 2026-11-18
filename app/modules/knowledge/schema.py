@@ -2,10 +2,10 @@
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer
+from pydantic import ConfigDict, Field
 
 from app.common.enums import DocumentStatus
-from app.common.schema import ApiInModel, ApiOutModel, UtcDateTime
+from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
 
 
 class KnowledgeBaseCreate(ApiInModel):
@@ -39,23 +39,17 @@ class KnowledgeBaseOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
+    id: HexUUID
     name: str
     code: str
     description: str | None = None
-    icon_id: UUID | None = None
-    organization_id: UUID | None = None
-    embedding_model_id: UUID | None = None
+    icon_id: HexUUID | None = None
+    organization_id: HexUUID | None = None
+    embedding_model_id: HexUUID | None = None
     status: int
-    creator_id: UUID | None = None
+    creator_id: HexUUID | None = None
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "icon_id", "organization_id", "embedding_model_id", "creator_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class KnowledgeBaseQuery(ApiInModel):
     """知识库分页查询。"""
@@ -72,22 +66,16 @@ class DocumentOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    knowledge_base_id: UUID
-    file_id: UUID | None = None
+    id: HexUUID
+    knowledge_base_id: HexUUID
+    file_id: HexUUID | None = None
     name: str
     status: DocumentStatus
     chunk_count: int
     error_message: str | None = None
-    uploader_id: UUID | None = None
+    uploader_id: HexUUID | None = None
     create_time: UtcDateTime
     update_time: UtcDateTime
-
-    @field_serializer("id", "knowledge_base_id", "file_id", "uploader_id")
-    def serialize_id(self, value: UUID | None) -> str | None:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex if value else None
-
 
 class DocumentQuery(ApiInModel):
     """文档分页查询。"""
@@ -104,9 +92,9 @@ class ChunkOut(ApiOutModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    document_id: UUID
-    knowledge_base_id: UUID
+    id: HexUUID
+    document_id: HexUUID
+    knowledge_base_id: HexUUID
     seq_no: int
     content: str
     section_path: str | None = Field(
@@ -119,21 +107,15 @@ class ChunkOut(ApiOutModel):
     vector_id: str | None = None
     create_time: UtcDateTime
 
-    @field_serializer("id", "document_id", "knowledge_base_id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
-
 class ChunkSearchOut(ApiOutModel):
     """分块搜索出参（含来源文档名）。"""
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    document_id: UUID
+    id: HexUUID
+    document_id: HexUUID
     document_name: str = Field(default="", description="来源文档名")
-    knowledge_base_id: UUID
+    knowledge_base_id: HexUUID
     seq_no: int
     content: str
     section_path: str | None = Field(
@@ -144,12 +126,6 @@ class ChunkSearchOut(ApiOutModel):
     token_count: int | None = None
     char_count: int | None = None
     create_time: UtcDateTime
-
-    @field_serializer("id", "document_id", "knowledge_base_id")
-    def serialize_id(self, value: UUID) -> str:
-        """输出不带连字符的 32 位十六进制字符串。"""
-        return value.hex
-
 
 class ChunkSearchQuery(ApiInModel):
     """分块关键字搜索入参。"""
