@@ -335,6 +335,19 @@ def _is_timeout(exc: BaseException) -> bool:
 
 def classify_exception(exc: BaseException) -> tuple[str, str, str]:
     """把异常映射为 (status, finish_reason, error_code)。"""
+    # 延迟导入：避免 audit 与 chat.context 在模块初始化阶段形成依赖环
+    from app.modules.ai.chat.context.guard import ContextOverflowError
+    from app.modules.ai.chat.context.types import ContextOverflowReason
+
+    if isinstance(exc, ContextOverflowError):
+        code = {
+            ContextOverflowReason.CONFIG: ChatAuditErrorCode.CONTEXT_CONFIG,
+            ContextOverflowReason.SYSTEM: ChatAuditErrorCode.CONTEXT_SYSTEM,
+            ContextOverflowReason.INPUT: ChatAuditErrorCode.CONTEXT_INPUT,
+            ContextOverflowReason.ACTIVE_TURN: ChatAuditErrorCode.CONTEXT_ACTIVE_TURN,
+        }[exc.reason]
+        return ChatAuditStatus.FAILED, ChatAuditFinishReason.ERROR, code
+
     if _is_timeout(exc):
         return (
             ChatAuditStatus.TIMEOUT,

@@ -165,6 +165,8 @@ def build_prompt_snapshot(
     grounding: bool,
     no_evidence_note: bool,
     abstained: bool,
+    context_stats: dict | None = None,
+    guard_stats: list[dict] | None = None,
 ) -> dict:
     """构造本次执行实际使用的提示词/检索关键节点快照。"""
     settings = get_settings()
@@ -206,6 +208,9 @@ def build_prompt_snapshot(
             "no_evidence_note": no_evidence_note,
             "abstained": abstained,
         },
+        # 初始分配与每次 ModelRequest 的 Guard 统计分开记录（只进审计 JSON）
+        "context": context_stats,
+        "guard": guard_stats,
         "redacted": system_hit,
         "truncated": False,
     }

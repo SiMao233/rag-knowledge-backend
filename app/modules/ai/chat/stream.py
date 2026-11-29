@@ -48,6 +48,17 @@ from app.modules.ai.audit.service import (
     classify_exception,
     finish_turn,
 )
+from app.modules.ai.chat.context import (
+    ContextBudgetMiddleware,
+    ContextOverflowError,
+    ContextPlan,
+    ContextPolicy,
+    ModelRequestBudget,
+    guard_messages,
+    plan_context,
+    resolve_context_policy,
+)
+from app.modules.ai.chat.context.estimator import default_token_counter
 from app.modules.ai.chat.messages import (
     TOOL_OUTPUT_LIMIT,
     accumulate_usage,
@@ -70,7 +81,6 @@ from app.modules.ai.chat.runtime import (
     StepCollector,
     StreamEvent,
     TokenTimer,
-    close_llm,
 )
 from app.modules.ai.chat.schema import (
     AiStreamDeltaOut,
@@ -95,8 +105,12 @@ from app.modules.ai.rag.grounding import (
 from app.modules.ai.rag.query import apply_query_rewrite
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
-from app.modules.ai.tooling.registry import tool_capability
-from app.modules.ai.tooling.runtime import ToolContext, build_agent_middleware
+from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL, tool_capability
+from app.modules.ai.tooling.runtime import (
+    ToolContext,
+    build_agent_middleware,
+    build_tool_budget_middleware,
+)
 from app.modules.ai.tools import build_tools
 
 # ---- 旁路能力：独立短会话落库（不得影响流式结果）----
@@ -198,12 +212,27 @@ async def _record_usage(
     )
 
 
+def _context_policy(ctx: ChatStreamContext) -> ContextPolicy:
+    """预检已解析时直接用；旧测试夹具缺字段时按同一 Resolver 兜底。"""
+    policy = getattr(ctx, "context_policy", None)
+    if isinstance(policy, ContextPolicy):
+        return policy
+    return resolve_context_policy(
+        config=ctx.config,
+        model_context_window=None,
+        raw_max_output_tokens=ctx.config.get("max_tokens"),
+        tools_enabled=bool(ctx.config.get("tools")),
+        agent_id=ctx.agent_id,
+        model_code=ctx.model_code,
+    )
+
+
 # ---- 两条执行路径的内层生成器 ----
 
 
 async def _stream_rag_mode(
     ctx: ChatStreamContext,
-    context: str,
+    messages: list[Any],
     parts: list[str],
     reasoning_parts: list[str],
     usage: dict[str, int],
@@ -211,24 +240,9 @@ async def _stream_rag_mode(
     model_calls: dict[str, int],
     call_counter: ModelCallCounter,
     timer: TokenTimer,
-    *,
-    grounding: bool,
-    no_evidence_note: bool,
 ) -> AsyncIterator[StreamEvent]:
-    """纯 RAG 模式：用已检索好的参考资料组装消息，再流式调用模型。
-
-    `grounding` / `no_evidence_note` 由 `stream_chat` 从 grounding.py 的判定结果传入，
-    决定是否注入严格接地规则与「本轮无资料」说明（两者都交给 `build_messages`）。
-    """
+    """纯 RAG 模式：消息已由 `stream_chat` 统一预算并 Guard，直接流式调用。"""
     model_calls["n"] += 1
-    messages = build_messages(
-        system_prompt_of(ctx.config),
-        context,
-        ctx.history,
-        ctx.user_input,
-        grounding=grounding,
-        no_evidence_note=no_evidence_note,
-    )
     settings = get_settings()
     async for chunk in ctx.llm.astream(
         messages,
@@ -251,7 +265,9 @@ async def _stream_rag_mode(
 async def _stream_tool_mode(
     ctx: ChatStreamContext,
     tools: list,
-    context: str,
+    system_prompt: str,
+    messages: list[Any],
+    middleware: list[Any],
     parts: list[str],
     reasoning_parts: list[str],
     usage: dict[str, int],
@@ -261,9 +277,6 @@ async def _stream_tool_mode(
     tool_inputs: dict[str, Any],
     timer: TokenTimer,
     collector: StepCollector,
-    *,
-    grounding: bool,
-    no_evidence_note: bool,
 ) -> AsyncIterator[StreamEvent]:
     """工具模式：走 LangChain 智能体逐 token 流式，并把工具调用过程推给前端。
 
@@ -279,16 +292,9 @@ async def _stream_tool_mode(
     agent = create_agent(
         ctx.llm,
         tools,
-        system_prompt=compose_system_prompt(
-            system_prompt_of(ctx.config),
-            context,
-            grounding=grounding,
-            no_evidence_note=no_evidence_note,
-        ),
-        # 仅当启用数据查询工具时才有中间件（否则空列表，行为与改造前一致）
-        middleware=build_agent_middleware(ctx.config),
+        system_prompt=system_prompt,
+        middleware=middleware,
     )
-    messages = build_messages("", "", ctx.history, ctx.user_input)
     started_tools: set[str] = set()
 
     # stream_mode="messages"：逐 token 产出 (消息块, 元数据) 二元组
@@ -366,6 +372,7 @@ def _audit_content(
     ctx: ChatStreamContext,
     *,
     context: str,
+    history_messages: int,
     rewrite: Any | None,
     hits: list[dict],
     sources: list[dict],
@@ -375,6 +382,8 @@ def _audit_content(
     abstain: bool,
     steps: list[dict],
     tool_inputs: dict[str, Any],
+    context_stats: dict | None,
+    guard_stats: list[dict] | None,
 ) -> tuple[dict, list[dict] | None]:
     """构造审计用的提示词/检索/工具快照（与同步路径共用同一套纯函数口径）。"""
     mode = ctx.content_mode or get_settings().ai_audit_content_mode
@@ -386,7 +395,7 @@ def _audit_content(
             grounding=grounding,
             no_evidence_note=no_evidence_note,
         ),
-        history_messages=len(ctx.history),
+        history_messages=history_messages,
         rewrite=rewrite,
         hits=hits,
         sources=sources,
@@ -394,6 +403,8 @@ def _audit_content(
         grounding=grounding,
         no_evidence_note=no_evidence_note,
         abstained=abstain,
+        context_stats=context_stats,
+        guard_stats=guard_stats,
     )
     audit_steps = build_audit_steps(steps, tool_inputs, mode=mode)
     return enforce_snapshot_size(snapshot, audit_steps, mode=mode)
@@ -431,6 +442,11 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     rewrite = None
     hits: list[dict] = []
     sources: list[dict] = []
+    history = ctx.history
+    policy = _context_policy(ctx)
+    plan: ContextPlan | None = None
+    guard_records: list[ModelRequestBudget] = []
+    start = 0
     # 本次请求内所有 LLM 调用的消息 ID（用于 model_call_count 与 token 去重）
     usage_ids: set[str] = set()
     # 至少发起过一次对话模型调用（网关不返回 usage_metadata 时仍能计数）
@@ -478,10 +494,12 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
     )
 
     try:
+        retrieval_step_id: str | None = None
         # 预检索：只要绑定了知识库就检索（不受"模型是否愿意调工具"影响）
         # kind=retrieval：这是后端主动检索，并非模型发起的工具调用，前端需区别展示
         if ctx.config.get("knowledge_ids"):
             step_id = uuid4().hex
+            retrieval_step_id = step_id
             # 预检索发生在任何 LLM 调用之前，推理必为空 → 锚点恒为 0
             yield _emit(
                 StreamEvent(
@@ -500,7 +518,12 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             # 查询改写（可选）：放在 collector.start 之后，耗时会计入该检索步骤的 cost_ms。
             # ⚠️ 只影响检索用 query —— 下面 build_messages 仍用 ctx.user_input（原始问题），
             # 改写结果绝不替换发给模型的消息，也绝不进入最终答案。
-            rewrite = await apply_query_rewrite(ctx.rewrite_llm, ctx.user_input, ctx.history)
+            rewrite = await apply_query_rewrite(
+                ctx.rewrite_llm,
+                ctx.user_input,
+                history,
+                context_window=policy.context_window,
+            )
             hits = await _retrieve_hits_short_session(ctx.config, rewrite.rewritten_query)
             # 证据接地判定：与同步路径共用 grounding.py 的同一套函数，口径必然一致
             assessment = assess_evidence(hits)
@@ -511,6 +534,29 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             cited["n"] += len(hits)
             context = format_context(hits, start)
             sources = build_sources(hits, start)
+        plan_error: ContextOverflowError | None = None
+        if not abstain:
+            plan = plan_context(
+                policy=policy,
+                system_prompt=system_prompt_of(ctx.config),
+                user_input=ctx.user_input,
+                history=history,
+                hits=hits,
+                tools=tools,
+                context_as_message=not bool(tools),
+                grounding=grounding,
+                no_evidence_note=no_evidence_note,
+                start=start,
+            )
+            history = plan.history
+            hits = list(plan.hits)
+            context = plan.context
+            sources = plan.sources
+            cited["n"] = start + len(hits)
+            if plan.overflow_reason is not None:
+                plan_error = ContextOverflowError(plan.overflow_reason)
+
+        if retrieval_step_id is not None:
             # 拒答时把判定结论写进步骤摘要：前端不解析 grounding 出参也能看懂发生了什么
             summary = f"命中 {len(hits)} 条参考资料"
             if abstain:
@@ -522,7 +568,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                     "tool",
                     AiStreamToolOut(
                         **collector.finish(
-                            step_id,
+                            retrieval_step_id,
                             KNOWLEDGE_TOOL,
                             StepKind.RETRIEVAL.value,
                             summary,
@@ -532,6 +578,9 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                     ),
                 )
             )
+
+        if plan_error is not None:
+            raise plan_error
 
         if abstain:
             # 证据不足：直接返回后端固定文案，**不调用任何 LLM**（唯一确定性的「不猜」保证）。
@@ -543,10 +592,39 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             audit_reason = ChatAuditFinishReason.ABSTAIN
             yield _emit(StreamEvent("delta", AiStreamDeltaOut(content=answer)))
         elif tools:
+            settings = get_settings()
+            per_tool_limits = (
+                {BUSINESS_DATA_QUERY_TOOL: settings.analytics_max_tool_calls}
+                if BUSINESS_DATA_QUERY_TOOL in (ctx.config.get("tools") or [])
+                else None
+            )
+            system_text = compose_system_prompt(
+                system_prompt_of(ctx.config),
+                context,
+                grounding=grounding,
+                no_evidence_note=no_evidence_note,
+            )
+            messages = build_messages("", "", history, ctx.user_input)
             async for event in _stream_tool_mode(
                 ctx,
                 tools,
-                context,
+                system_text,
+                messages,
+                [
+                    ContextBudgetMiddleware(
+                        policy,
+                        history_message_count=len(history),
+                        records=guard_records,
+                    ),
+                    *build_tool_budget_middleware(
+                        max_output_chars=policy.max_tool_output_chars,
+                        max_result_tokens=policy.tool_result_max_tokens,
+                        max_tool_calls=policy.tool_max_calls,
+                        count_text=default_token_counter().count_text,
+                        per_tool_limits=per_tool_limits,
+                    ),
+                    *build_agent_middleware(ctx.config, include_tool_limit=False),
+                ],
                 parts,
                 reasoning_parts,
                 usage,
@@ -556,14 +634,23 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 tool_inputs,
                 timer,
                 collector,
-                grounding=grounding,
-                no_evidence_note=no_evidence_note,
             ):
                 yield _emit(event)
         else:
+            messages = build_messages(
+                system_prompt_of(ctx.config),
+                context,
+                history,
+                ctx.user_input,
+                grounding=grounding,
+                no_evidence_note=no_evidence_note,
+            )
+            guard = guard_messages(messages, policy, records=guard_records)
+            if guard.overflow_reason is not None:
+                raise ContextOverflowError(guard.overflow_reason)
             async for event in _stream_rag_mode(
                 ctx,
-                context,
+                messages,
                 parts,
                 reasoning_parts,
                 usage,
@@ -571,8 +658,6 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 model_calls,
                 call_counter,
                 timer,
-                grounding=grounding,
-                no_evidence_note=no_evidence_note,
             ):
                 yield _emit(event)
     except (asyncio.CancelledError, GeneratorExit):
@@ -604,8 +689,12 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             ctx.model_code,
         )
         finish_reason = FINISH_ERROR
+        if isinstance(exc, ContextOverflowError):
+            error = AiStreamErrorOut(code=exc.code, message=exc.message)
+        else:
+            error = AiStreamErrorOut(code=500, message=f"模型调用失败: {exc}")
         yield _emit(
-            StreamEvent("error", AiStreamErrorOut(code=500, message=f"模型调用失败: {exc}"))
+            StreamEvent("error", error)
         )
     finally:
         # 取消屏蔽：客户端中断后仍要完成落库（不 shield 的话 await 会被立即取消）
@@ -661,6 +750,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                         snapshot, audit_steps = _audit_content(
                             ctx,
                             context=context,
+                            history_messages=len(history),
                             rewrite=rewrite,
                             hits=hits,
                             sources=sources,
@@ -670,6 +760,14 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                             abstain=abstain,
                             steps=collector.steps,
                             tool_inputs=tool_inputs,
+                            context_stats=(
+                                plan.stats_dict() if plan is not None else None
+                            ),
+                            guard_stats=(
+                                [record.as_dict() for record in guard_records]
+                                if guard_records
+                                else None
+                            ),
                         )
                         audit.apply_result(
                             status=audit_status,
@@ -734,9 +832,6 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                     trace_id=ctx.trace_id,
                     conversation_id=ctx.conv_id,
                 ).warning("AI 流式对话正常结束但正文为空 rid={}", ctx.request_id)
-            await close_llm(ctx.llm)
-            await close_llm(ctx.rewrite_llm)
-
     reasoning_text = "".join(reasoning_parts)
     answer_text = "".join(parts)
     yield _emit(

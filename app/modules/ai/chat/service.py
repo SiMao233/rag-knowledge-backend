@@ -55,6 +55,17 @@ from app.modules.ai.audit.service import (
     finish_turn,
     start_turn,
 )
+from app.modules.ai.chat.context import (
+    ContextBudgetMiddleware,
+    ContextOverflowError,
+    ContextPlan,
+    ContextPolicy,
+    ModelRequestBudget,
+    guard_messages,
+    plan_context,
+    resolve_context_policy,
+)
+from app.modules.ai.chat.context.estimator import default_token_counter
 from app.modules.ai.chat.messages import (
     accumulate_usage,
     build_messages,
@@ -72,7 +83,6 @@ from app.modules.ai.chat.runtime import (
     KNOWLEDGE_TOOL,
     ChatStreamContext,
     LlmRuntime,
-    close_llm,
 )
 from app.modules.ai.chat.schema import AiChatOut
 from app.modules.ai.chat.stream import persist_usage
@@ -91,9 +101,35 @@ from app.modules.ai.rag.query import apply_query_rewrite, build_rewrite_llm
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.reasoning import ReasoningChatOpenAI
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
-from app.modules.ai.tooling.registry import tool_capability
-from app.modules.ai.tooling.runtime import ToolContext, build_agent_middleware
+from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL, tool_capability
+from app.modules.ai.tooling.runtime import (
+    ToolContext,
+    build_agent_middleware,
+    build_tool_budget_middleware,
+)
 from app.modules.ai.tools import build_tools
+
+
+def _runtime_policy(
+    runtime: LlmRuntime,
+    config: dict,
+    *,
+    agent_id: UUID,
+    model_code: str,
+) -> ContextPolicy:
+    """旧测试夹具可能只给最小 runtime；缺策略时按同一 Resolver 兜底。"""
+    policy = getattr(runtime, "context_policy", None)
+    if isinstance(policy, ContextPolicy):
+        return policy
+    return resolve_context_policy(
+        config=config,
+        model_context_window=getattr(runtime, "context_window", None),
+        raw_max_output_tokens=getattr(runtime, "raw_max_output_tokens", None)
+        or config.get("max_tokens"),
+        tools_enabled=bool(config.get("tools")),
+        agent_id=agent_id,
+        model_code=model_code,
+    )
 
 
 class AiChatService:
@@ -241,6 +277,12 @@ class AiChatService:
         hits: list[dict] = []
         sources: list[dict] = []
         tool_inputs: dict = {}
+        plan: ContextPlan | None = None
+        guard_records: list[ModelRequestBudget] = []
+        policy = _runtime_policy(
+            runtime, config, agent_id=agent_id, model_code=model_code
+        )
+        start = 0
         try:
             # 预检索：与流式路径保持一致 —— 只要绑定知识库就先检索并注入参考资料，
             # 避免工具模式下模型不调工具就"没检索直接答"；同时记录一条 retrieval 步骤。
@@ -248,7 +290,12 @@ class AiChatService:
                 # 查询改写（可选）：把「那这个怎么办？」这类指代 / 省略问题结合历史补全成
                 # 自足问题后再检索。⚠️ 只影响检索用 query —— 后面组装消息仍用原始 user_input
                 # （改写绝不允许替换发给模型的消息，也不允许进入最终答案）。
-                rewrite = await apply_query_rewrite(runtime.rewrite_llm, user_input, history)
+                rewrite = await apply_query_rewrite(
+                    runtime.rewrite_llm,
+                    user_input,
+                    history,
+                    context_window=policy.context_window,
+                )
                 hits = await retrieve_hits(self.db, config, rewrite.rewritten_query)
                 # 证据接地判定：与流式路径共用 grounding.py 的同一套函数，口径必然一致
                 assessment = assess_evidence(hits)
@@ -259,6 +306,28 @@ class AiChatService:
                 cited["n"] += len(hits)
                 context = format_context(hits, start)
                 sources = build_sources(hits, start)
+
+            if not abstain:
+                # 拒答不进入预算；正常对话统一分配历史/RAG/工具预留。
+                plan = plan_context(
+                    policy=policy,
+                    system_prompt=system_prompt,
+                    user_input=user_input,
+                    history=history,
+                    hits=hits,
+                    tools=tools,
+                    context_as_message=not bool(tools),
+                    grounding=grounding,
+                    no_evidence_note=no_evidence_note,
+                    start=start,
+                )
+                history = plan.history
+                hits = list(plan.hits)
+                context = plan.context
+                sources = plan.sources
+                cited["n"] = start + len(hits)
+
+            if config.get("knowledge_ids"):
                 # 拒答时把判定结论写进步骤摘要（与流式路径的文案一致）
                 summary = f"命中 {len(hits)} 条参考资料"
                 if abstain:
@@ -277,11 +346,14 @@ class AiChatService:
                         "cost_ms": None,
                         # 预检索在 LLM 调用之前，推理必为空
                         "reasoning_offset": 0,
-                        "sources": build_sources(hits, start) or None,
+                        "sources": sources or None,
                         # 与流式路径同形状：无结构化结果的步骤也要显式带该键（落库快照一致）
                         "result": None,
                     }
                 )
+
+            if plan is not None and plan.overflow_reason is not None:
+                raise ContextOverflowError(plan.overflow_reason)
 
             if abstain:
                 # 证据不足：后端固定文案，**不调用任何 LLM**（与流式路径同一套判定）
@@ -290,6 +362,12 @@ class AiChatService:
             elif tools:
                 from langchain.agents import create_agent
 
+                settings = get_settings()
+                per_tool_limits = (
+                    {BUSINESS_DATA_QUERY_TOOL: settings.analytics_max_tool_calls}
+                    if BUSINESS_DATA_QUERY_TOOL in (config.get("tools") or [])
+                    else None
+                )
                 agent_graph = create_agent(
                     llm,
                     tools,
@@ -299,8 +377,21 @@ class AiChatService:
                         grounding=grounding,
                         no_evidence_note=no_evidence_note,
                     ),
-                    # 仅当启用数据查询工具时才有中间件（否则空列表，行为与改造前一致）
-                    middleware=build_agent_middleware(config),
+                    middleware=[
+                        ContextBudgetMiddleware(
+                            policy,
+                            history_message_count=len(history),
+                            records=guard_records,
+                        ),
+                        *build_tool_budget_middleware(
+                            max_output_chars=policy.max_tool_output_chars,
+                            max_result_tokens=policy.tool_result_max_tokens,
+                            max_tool_calls=policy.tool_max_calls,
+                            count_text=default_token_counter().count_text,
+                            per_tool_limits=per_tool_limits,
+                        ),
+                        *build_agent_middleware(config, include_tool_limit=False),
+                    ],
                 )
                 msgs = build_messages("", "", history, user_input)
                 model_calls["n"] += 1
@@ -330,6 +421,13 @@ class AiChatService:
                     grounding=grounding,
                     no_evidence_note=no_evidence_note,
                 )
+                guard = guard_messages(
+                    messages,
+                    policy,
+                    records=guard_records,
+                )
+                if guard.overflow_reason is not None:
+                    raise ContextOverflowError(guard.overflow_reason)
                 model_calls["n"] += 1
                 response = await llm.ainvoke(
                     messages,
@@ -368,6 +466,12 @@ class AiChatService:
                         abstain=abstain,
                         steps=steps,
                         tool_inputs=tool_inputs,
+                        context_stats=plan.stats_dict() if plan is not None else None,
+                        guard_stats=(
+                            [record.as_dict() for record in guard_records]
+                            if guard_records
+                            else None
+                        ),
                     )
                     audit.apply_result(
                         status=audit_status,
@@ -389,11 +493,9 @@ class AiChatService:
                     await finish_turn(audit)
                 except Exception:  # noqa: BLE001 - 审计失败不得覆盖原始异常
                     logger.exception("AI 审计收尾失败 request_id={}", request_id)
+            if isinstance(exc, ContextOverflowError):
+                raise
             raise BizError(f"模型调用失败: {exc}") from exc
-        finally:
-            await close_llm(runtime.llm)
-            await close_llm(runtime.rewrite_llm)
-
         # 落库 assistant 回复（同步路径拿不到「首 token」时刻，两个耗时字段留空）
         message_id: UUID | None = None
         if conv_id is not None:
@@ -433,6 +535,12 @@ class AiChatService:
                     abstain=abstain,
                     steps=steps,
                     tool_inputs=tool_inputs,
+                    context_stats=plan.stats_dict() if plan is not None else None,
+                    guard_stats=(
+                        [record.as_dict() for record in guard_records]
+                        if guard_records
+                        else None
+                    ),
                 )
                 audit.apply_result(
                     status=audit_status,
@@ -599,6 +707,7 @@ class AiChatService:
             provider_code=runtime.provider_code,
             input_price=runtime.input_price,
             output_price=runtime.output_price,
+            context_policy=getattr(runtime, "context_policy", None),
             # 查询改写客户端（流式阶段请求级会话已归还，但它不依赖会话，可安全传递）
             rewrite_llm=runtime.rewrite_llm,
             request_id=request_id,
@@ -662,6 +771,8 @@ class AiChatService:
         abstain: bool,
         steps: list[dict],
         tool_inputs: dict,
+        context_stats: dict | None = None,
+        guard_stats: list[dict] | None = None,
     ) -> tuple[dict, list[dict] | None]:
         """构造审计用的提示词/检索/工具快照（两条执行路径共用）。"""
         snapshot = build_prompt_snapshot(
@@ -680,6 +791,8 @@ class AiChatService:
             grounding=grounding,
             no_evidence_note=no_evidence_note,
             abstained=abstain,
+            context_stats=context_stats,
+            guard_stats=guard_stats,
         )
         audit_steps = build_audit_steps(steps, tool_inputs, mode=mode)
         return enforce_snapshot_size(snapshot, audit_steps, mode=mode)
@@ -704,6 +817,7 @@ class AiChatService:
         provider_code: str | None = None
         input_price: Decimal | None = None
         output_price: Decimal | None = None
+        model_context_window: int | None = None
 
         if agent.model_id is not None:
             instance = await self.instance_repo.get_by_id(agent.model_id)
@@ -712,6 +826,7 @@ class AiChatService:
             if instance.status != 1:
                 raise BizError("Agent 绑定的模型实例已停用")
             model_code = instance.code
+            model_context_window = getattr(instance, "max_tokens", None)
             model_instance_id = instance.id
             input_price = instance.input_price
             output_price = instance.output_price
@@ -730,6 +845,15 @@ class AiChatService:
         if base_url and "opencode" in base_url:
             default_headers = {"x-opencode-session": session_id.hex[:8] if session_id else ""}
 
+        policy = resolve_context_policy(
+            config=config,
+            model_context_window=model_context_window,
+            raw_max_output_tokens=config.get("max_tokens"),
+            tools_enabled=bool(config.get("tools")),
+            agent_id=getattr(agent, "id", None),
+            model_code=model_code,
+        )
+
         return LlmRuntime(
             llm=ReasoningChatOpenAI(
                 model=model_code,
@@ -737,7 +861,8 @@ class AiChatService:
                 base_url=base_url,
                 default_headers=default_headers,
                 temperature=float(config.get("temperature", 0.7)),
-                max_tokens=int(config.get("max_tokens", 2048)),
+                # 只传“最大输出”，模型实例的 max_tokens 只作上下文窗口
+                max_tokens=policy.max_output_tokens,
                 max_retries=settings.ai_max_retries,
                 timeout=settings.ai_request_timeout,
                 # 流式请求 token 用量（网关不支持时用 AI_STREAM_USAGE=false 关闭）
@@ -749,6 +874,10 @@ class AiChatService:
             provider_code=provider_code,
             input_price=input_price,
             output_price=output_price,
+            context_window=policy.context_window,
+            max_output_tokens=policy.max_output_tokens,
+            raw_max_output_tokens=policy.raw_max_output_tokens,
+            context_policy=policy,
             # 查询改写客户端：复用上面的 model / base_url / api_key / default_headers，
             # 但超时与 token 预算独立（且 max_retries=0），避免拖慢或影响主 Chat 调用；
             # 开关关闭时它不会被调用（唯一的 gate 在 query.apply_query_rewrite 内）。

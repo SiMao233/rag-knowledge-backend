@@ -33,6 +33,11 @@ from langchain_core.messages import HumanMessage
 from loguru import logger
 
 from app.core.config import get_settings
+from app.modules.ai.chat.context.estimator import (
+    MESSAGE_OVERHEAD_TOKENS,
+    default_token_counter,
+)
+from app.modules.ai.chat.context.history import fit_history
 from app.modules.ai.chat.messages import chunk_text
 from app.modules.ai.reasoning import ReasoningChatOpenAI
 
@@ -210,6 +215,44 @@ def _build_prompt(query: str, history_text: str) -> str:
     return f"{REWRITE_PROMPT}\n\n对话历史：\n{history_text}\n\n最新问题：{query}\n\n改写后的问题："
 
 
+def _fit_rewrite_prompt(
+    query: str,
+    history: list[tuple[str, str]],
+    *,
+    context_window: int | None,
+) -> str | None:
+    """按模型窗口裁剪历史；当前问题永不截断，放不下返回 None。"""
+    settings = get_settings()
+    window = context_window if context_window and context_window > 0 else (
+        settings.ai_context_default_window
+    )
+    input_limit = (
+        window
+        - settings.rag_query_rewrite_max_tokens
+        - settings.ai_context_reserve_tokens
+    )
+    if input_limit <= 0:
+        return None
+
+    counter = default_token_counter()
+    rounds = settings.rag_query_rewrite_history_rounds
+    if rounds <= 0:
+        # 与 _format_history 的既有语义一致：0 表示不限制轮数
+        rounds = max(1, len(history))
+    for turns in range(rounds, -1, -1):
+        fitted = fit_history(
+            history,
+            max_turns=turns,
+            max_tokens=None,
+            max_message_chars=settings.ai_context_max_message_chars,
+            counter=counter,
+        )
+        prompt = _build_prompt(query, _format_history(fitted.history))
+        if counter.count_text(prompt) + MESSAGE_OVERHEAD_TOKENS <= input_limit:
+            return prompt
+    return None
+
+
 # ---- 改写器实现 ----
 
 
@@ -246,13 +289,22 @@ class LlmQueryRewriter:
 
     name = LLM
 
-    def __init__(self, llm: Any) -> None:
+    def __init__(self, llm: Any, *, context_window: int | None = None) -> None:
         self._llm = llm
+        self._context_window = context_window
 
     async def process(self, query: str, history: list[tuple[str, str]]) -> QueryRewriteResult:
         """产出改写结果；输出非法时返回 `source=FAILURE`（调用方据此回退原问题）。"""
         started = time.perf_counter()
-        messages = [HumanMessage(content=_build_prompt(query, _format_history(history)))]
+        prompt = _fit_rewrite_prompt(
+            query, history, context_window=self._context_window
+        )
+        if prompt is None:
+            logger.warning(
+                "Query Rewrite 输入超出模型窗口，回退原问题 原问题={}", query
+            )
+            return _identity(query, RewriteSource.FAILURE)
+        messages = [HumanMessage(content=prompt)]
         response = await self._llm.ainvoke(messages)
         elapsed_ms = _elapsed_ms(started)
 
@@ -297,6 +349,8 @@ async def apply_query_rewrite(
     llm: Any | None,
     query: str,
     history: list[tuple[str, str]] | None,
+    *,
+    context_window: int | None = None,
 ) -> QueryRewriteResult:
     """查询改写的**唯一编排入口**：门控 → 调用 → 校验 → 降级（保证不抛异常）。
 
@@ -322,7 +376,7 @@ async def apply_query_rewrite(
         logger.warning("Query Rewrite 无可用模型，回退原问题 原问题={}", query)
         return await NoopQueryRewriter(RewriteSource.FAILURE).process(query, history)
 
-    rewriter = LlmQueryRewriter(llm)
+    rewriter = LlmQueryRewriter(llm, context_window=context_window)
     started = time.perf_counter()
     try:
         result = await rewriter.process(query, history)

@@ -2,10 +2,35 @@
 
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_serializer, model_validator
+from pydantic import ConfigDict, Field, field_serializer, model_serializer, model_validator
 
 from app.common.enums import AGENT_TYPE_CAPABILITIES, AgentStatus, AgentType, CapabilityCode
 from app.common.schema import ApiInModel, ApiOutModel, HexUUID, UtcDateTime
+
+
+class AgentContextPolicy(ApiInModel):
+    """Agent 级上下文策略（可选；缺省字段继承系统默认值）。
+
+    这些值只是“期望值”，运行时由 Policy Resolver 与系统安全上限取 min；
+    Agent 不能突破系统上限，也不能配置 Token 估算算法或预算优先级。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    history_turns: int | None = Field(
+        default=None,
+        ge=0,
+        description="期望保留的历史完整轮数；0 表示不保留历史",
+    )
+    rag_max_tokens: int | None = Field(
+        default=None, ge=1, description="预检索 RAG 资料 Token 上限"
+    )
+    tool_max_calls: int | None = Field(
+        default=None, ge=1, description="单轮工具调用次数期望值"
+    )
+    tool_result_max_tokens: int | None = Field(
+        default=None, ge=1, description="单轮工具结果累计 Token 期望值"
+    )
 
 
 class AgentConfig(ApiInModel):
@@ -30,6 +55,9 @@ class AgentConfig(ApiInModel):
     tools: list[str] = Field(default_factory=list, description="启用的工具列表")
     knowledge_ids: list[UUID] = Field(default_factory=list, description="关联知识库 ID 列表")
     memory: dict = Field(default_factory=dict, description="记忆配置")
+    context_policy: AgentContextPolicy | None = Field(
+        default=None, description="上下文策略；空=系统默认"
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -52,6 +80,24 @@ class AgentConfig(ApiInModel):
     def serialize_knowledge_ids(self, value: list[UUID]) -> list[str]:
         """输出不带连字符的 32 位十六进制字符串（与全站 UUID 出参约定一致）。"""
         return [v.hex for v in value]
+
+    @model_serializer(mode="wrap")
+    def _serialize_context_policy(self, handler):
+        """未配置 context_policy 时不输出该键，保持历史 Agent 响应结构不变。"""
+        data = handler(self)
+        for key in ("context_policy", "contextPolicy"):
+            if key not in data:
+                continue
+            value = data[key]
+            if value is None:
+                data.pop(key, None)
+            elif isinstance(value, dict):
+                cleaned = {k: v for k, v in value.items() if v is not None}
+                if cleaned:
+                    data[key] = cleaned
+                else:
+                    data.pop(key, None)
+        return data
 
 
 class AgentTypeOption(ApiOutModel):

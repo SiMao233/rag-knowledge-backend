@@ -52,6 +52,11 @@ class ChatAuditErrorCode:
     INTERNAL_ERROR = "INTERNAL_ERROR"
     CLIENT_CANCELLED = "CLIENT_CANCELLED"
     AUDIT_STALE = "AUDIT_STALE"
+    # 上下文预算阻断：保留 ContextOverflowReason 的原始语义，不合并成 CONFIG_ERROR
+    CONTEXT_CONFIG = "CONTEXT_CONFIG"
+    CONTEXT_SYSTEM = "CONTEXT_SYSTEM"
+    CONTEXT_INPUT = "CONTEXT_INPUT"
+    CONTEXT_ACTIVE_TURN = "CONTEXT_ACTIVE_TURN"
 
 
 class AiChatAudit(TimestampMixin, Base):

@@ -105,6 +105,32 @@ class Settings(BaseSettings):
     # 若网关不支持会返回 400，可在 .env 设 AI_STREAM_USAGE=false 关闭）
     ai_stream_usage: bool = True
 
+    # ---- AI 对话上下文预算（阶段 1：防溢出）----
+    # 只控制 history/RAG 的 token 预算；工具安全限制与输出上限独立生效
+    ai_context_budget_enabled: bool = True
+    # 模型上下文窗口来源：auto=可信时使用模型字段，model=强制使用，default=忽略模型字段
+    ai_context_model_window_source: Literal["auto", "model", "default"] = "auto"
+    # auto 模式下低于该值的模型窗口视为不可靠，回退默认窗口
+    ai_context_min_model_window: int = Field(default=4096, gt=0)
+    # 模型未配置可靠窗口时的兜底值
+    ai_context_default_window: int = Field(default=32768, gt=0)
+    # 系统最大输出 Token（夹紧 AgentConfig.max_tokens）
+    ai_context_max_output_tokens: int = Field(default=8192, gt=0)
+    # 估算误差、消息格式与协议开销的安全余量
+    ai_context_reserve_tokens: int = Field(default=1024, gt=0)
+    # 启用工具时为 Tool Schema 预留的预算（最终以实际工具定义估算为准）
+    ai_context_tool_schema_tokens: int = Field(default=1500, gt=0)
+    # 单次工具结果正文的硬上限（字符）
+    ai_context_max_tool_output_chars: int = Field(default=3000, gt=0)
+    # 单轮工具结果累计 Token 上限
+    ai_context_tool_result_max_tokens: int = Field(default=12000, gt=0)
+    # 单轮所有工具调用总次数上限
+    ai_context_max_tool_calls: int = Field(default=8, gt=0)
+    # 预检索 RAG 资料 Token 上限
+    ai_context_rag_max_tokens: int = Field(default=4000, gt=0)
+    # 单条历史消息字符上限
+    ai_context_max_message_chars: int = Field(default=2000, gt=0)
+
     # ---- AI 对话审计（ai_chat_audit）----
     # 总开关：关闭后不创建/更新审计记录，聊天行为完全不变
     ai_audit_enabled: bool = True

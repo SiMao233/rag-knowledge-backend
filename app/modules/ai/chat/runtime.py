@@ -18,20 +18,8 @@ from typing import Any
 from uuid import UUID
 
 from langchain_openai import ChatOpenAI
-from loguru import logger
 
 from app.common.enums import CapabilityCode
-
-
-async def close_llm(llm: Any | None) -> None:
-    """关闭 ChatOpenAI 的底层 HTTP 客户端（fake/None 安全跳过）。"""
-    client = getattr(llm, "root_async_client", None)
-    if client is None:
-        return
-    try:
-        await client.close()
-    except Exception as exc:  # noqa: BLE001 - 清理失败不能覆盖主流程结果
-        logger.warning("LLM 客户端关闭失败 err={!r}", exc)
 
 # ---- 共享常量（stream 与 service 两条路径口径一致）----
 
@@ -213,6 +201,11 @@ class LlmRuntime:
     output_price: Decimal | None = None
     # 查询改写专用客户端（复用上面的供应商参数，但超时 / token 预算独立）
     rewrite_llm: ChatOpenAI | None = None
+    # 模型窗口与输出上限快照（由 Policy Resolver 计算，二者语义不同）
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    raw_max_output_tokens: int | None = None
+    context_policy: Any | None = None
 
 
 @dataclass
@@ -240,6 +233,8 @@ class ChatStreamContext:
     output_price: Decimal | None = None
     # 查询改写专用客户端（None 表示不可用 → 改写直接降级为不改写）
     rewrite_llm: ChatOpenAI | None = None
+    # 预检阶段解析的不可变上下文策略（旧测试未提供时在 stream 内兜底解析）
+    context_policy: Any | None = None
     # ---- 请求关联与审计（入口层生成/透传，下游不得重新生成）----
     request_id: str = ""
     trace_id: str = ""
