@@ -553,6 +553,27 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
             context = plan.context
             sources = plan.sources
             cited["n"] = start + len(hits)
+            logger.bind(
+                event="ai_context.plan",
+                request_id=ctx.request_id,
+                trace_id=ctx.trace_id,
+                conversation_id=ctx.conv_id,
+                agent_id=ctx.agent_id,
+                model=ctx.model_code,
+            ).info(
+                "上下文预算 request_id={} agent_id={} stats={}",
+                ctx.request_id,
+                ctx.agent_id,
+                plan.stats_dict(),
+            )
+            logger.bind(
+                event="ai_context.plan.detail",
+                request_id=ctx.request_id,
+            ).debug(
+                "上下文预算明细 hits={} sources={}",
+                plan.hits,
+                plan.sources,
+            )
             if plan.overflow_reason is not None:
                 plan_error = ContextOverflowError(plan.overflow_reason)
 
@@ -615,6 +636,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                         policy,
                         history_message_count=len(history),
                         records=guard_records,
+                        request_id=ctx.request_id,
                     ),
                     *build_tool_budget_middleware(
                         max_output_chars=policy.max_tool_output_chars,

@@ -326,6 +326,27 @@ class AiChatService:
                 context = plan.context
                 sources = plan.sources
                 cited["n"] = start + len(hits)
+                logger.bind(
+                    event="ai_context.plan",
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    conversation_id=conv_id,
+                    agent_id=agent_id,
+                    model=model_code,
+                ).info(
+                    "上下文预算 request_id={} agent_id={} stats={}",
+                    request_id,
+                    agent_id,
+                    plan.stats_dict(),
+                )
+                logger.bind(
+                    event="ai_context.plan.detail",
+                    request_id=request_id,
+                ).debug(
+                    "上下文预算明细 hits={} sources={}",
+                    plan.hits,
+                    plan.sources,
+                )
 
             if config.get("knowledge_ids"):
                 # 拒答时把判定结论写进步骤摘要（与流式路径的文案一致）
@@ -382,6 +403,7 @@ class AiChatService:
                             policy,
                             history_message_count=len(history),
                             records=guard_records,
+                            request_id=request_id,
                         ),
                         *build_tool_budget_middleware(
                             max_output_chars=policy.max_tool_output_chars,

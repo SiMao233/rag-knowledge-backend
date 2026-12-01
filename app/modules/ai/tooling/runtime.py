@@ -23,6 +23,7 @@ from uuid import UUID
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
+from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
@@ -126,6 +127,20 @@ class ToolOutputBudgetMiddleware(AgentMiddleware):
             return result
         text = _truncate_chars(result.content, self.max_output_chars)
         committed = self.counter.commit(text)
+        if committed.truncated:
+            logger.bind(event="ai_tool.output_budget").info(
+                "工具结果预算 original_chars={} kept_chars={} tokens={} "
+                "remaining_tokens={}",
+                len(result.content),
+                len(committed.text),
+                committed.tokens,
+                committed.remaining_tokens,
+            )
+            logger.bind(event="ai_tool.output_budget.detail").debug(
+                "工具结果截断明细 original={!r} kept={!r}",
+                result.content,
+                committed.text,
+            )
         if committed.text == result.content:
             return result
         return result.model_copy(update={"content": committed.text})

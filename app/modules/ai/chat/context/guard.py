@@ -339,12 +339,14 @@ class ContextBudgetMiddleware(AgentMiddleware):
         counter: TokenCounter | None = None,
         records: list[ModelRequestBudget] | None = None,
         history_message_count: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         super().__init__()
         self.policy = policy
         self.counter = counter or default_token_counter()
         self.records = records if records is not None else []
         self.history_message_count = history_message_count
+        self.request_id = request_id
 
     def before_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         if self.history_message_count is not None:
@@ -359,6 +361,38 @@ class ContextBudgetMiddleware(AgentMiddleware):
     def _prepare(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         budget = check_model_request(request, self.policy, counter=self.counter)
         self.records.append(budget)
+        logger.bind(
+            event="ai_context.guard.request",
+            request_id=self.request_id,
+        ).info(
+            "模型请求预算 request_id={} estimated={} limit={} active={} "
+            "trimmed_messages={} trimmed_turns={} overflow={}",
+            self.request_id,
+            budget.estimated_input_tokens,
+            budget.input_limit_tokens,
+            budget.active_turn_messages,
+            budget.trimmed_messages,
+            budget.trimmed_turns,
+            budget.overflow_reason.value if budget.overflow_reason else None,
+        )
+        logger.bind(
+            event="ai_context.guard.detail",
+            request_id=self.request_id,
+        ).debug(
+            "模型请求明细 system={} messages={} tools={} budget={}",
+            request.system_message.content if request.system_message else None,
+            [
+                {
+                    "type": type(message).__name__,
+                    "content": message.content,
+                    "tool_calls": getattr(message, "tool_calls", None),
+                    "tool_call_id": getattr(message, "tool_call_id", None),
+                }
+                for message in budget.messages
+            ],
+            [getattr(tool, "name", type(tool).__name__) for tool in request.tools or []],
+            budget.as_dict(),
+        )
         if budget.overflow_reason is not None:
             logger.bind(
                 event="ai_context.guard",
