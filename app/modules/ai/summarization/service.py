@@ -1,10 +1,16 @@
 """Conversation Summary Worker：取租约、加载增量消息、解析模型、生成并原子提交。
 
-5.3 只做基础版本：一次处理全部待摘要批次，不实现批次上限、批次间续租、
-遗留 RUNNING 巡检（5.4）。大 backlog 不保证在 job_timeout 内完成。
+5.4：单次最多处理 ``ai_summary_max_batches_per_run`` 个批次，提交到最后一个
+已处理 assistant 的边界；剩余目标保持 PENDING 续跑。批次间续租，续租失败立即
+中止；遗留 RUNNING / 丢失入队的 PENDING 由巡检 cron 恢复。
+
+消息加载始终有界（``load_limit``）；窗口内没有完整 Turn 时明确失败，不做无界
+回退或全量扫描。
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 from anyio import CancelScope
@@ -28,6 +34,7 @@ from app.modules.ai.summarization.generator import (
     SummaryOutputInvalidError,
     build_summary_llm,
     generate_summary,
+    plan_summary_batches,
     resolve_summary_budget,
 )
 from app.modules.ai.summarization.model import SummaryStatus
@@ -36,10 +43,16 @@ from app.modules.ai.summarization.repository import (
     ConversationSummaryRepository,
     utcnow,
 )
-from app.modules.ai.summarization.trigger import (
-    TurnSelection,
-    pair_complete_turns,
-)
+from app.modules.ai.summarization.trigger import pair_complete_turns
+
+# 每轮消息最多占 2 条；再乘 2 的余量容忍 pending user / 孤立 assistant
+_LOAD_MESSAGES_PER_TURN = 4
+# 单轮巡检最多处理的摘要行数
+_RECOVER_BATCH = 100
+
+
+class SummaryLeaseLostError(Exception):
+    """批次间续租失败：立即中止，不重试、不标记失败。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,11 +211,26 @@ def _to_turn(pair: tuple[AiMessage, AiMessage]) -> Turn:
     )
 
 
-def _pending_users(selection: TurnSelection) -> tuple[SummaryMessage, ...]:
+def _pending_users(messages: Sequence[AiMessage]) -> tuple[SummaryMessage, ...]:
     return tuple(
         SummaryMessage(role="user", content=message.content)
-        for message in selection.pending_users
+        for message in messages
     )
+
+
+def _select_prefix(
+    messages: Sequence[AiMessage], target_id: UUID, *, window_full: bool
+) -> list[AiMessage] | None:
+    """按 target 截取可处理前缀；目标不在窗口且窗口已满时返回整个窗口。"""
+    target_index = next(
+        (index for index, message in enumerate(messages) if message.id == target_id),
+        None,
+    )
+    if target_index is not None:
+        return list(messages[: target_index + 1])
+    if window_full:
+        return list(messages)
+    return None
 
 
 async def _mark_failed_safely(
@@ -310,18 +338,32 @@ async def _run(
         version = record.summary_version
         state.version = version
 
-        messages = await MessageRepository(db).list_after(conv_id, covered_id)
+        load_limit = (
+            settings.ai_summary_max_batches_per_run
+            * settings.ai_summary_batch_max_turns
+            * _LOAD_MESSAGES_PER_TURN
+        )
+        messages = await MessageRepository(db).list_after(
+            conv_id, covered_id, limit=load_limit
+        )
         if messages is None:
             raise SummaryInputError("cursor_not_found")
-        target_index = next(
-            (index for index, message in enumerate(messages) if message.id == target_id),
-            None,
+
+        prefix = _select_prefix(
+            messages, target_id, window_full=len(messages) >= load_limit
         )
-        if target_index is None:
+        if prefix is None:
             raise SummaryInputError("target_not_found")
-        prefix = messages[: target_index + 1]
         selection = pair_complete_turns(prefix)
         if not selection.pairs:
+            logger.bind(
+                event="ai_summary.no_complete_turns",
+                conversation_id=conv_id,
+                loaded_messages=len(prefix),
+                pending_user_count=len(selection.pending_users),
+                orphan_assistant_count=len(selection.orphan_assistants),
+                load_limit=load_limit,
+            ).warning("摘要窗口内没有完整 Turn，放弃本次处理（不做无界加载）")
             raise SummaryInputError("no_complete_turns")
 
         accounted = (
@@ -333,13 +375,12 @@ async def _run(
             raise SummaryInputError("coverage_mismatch")
 
         turns = [_to_turn(pair) for pair in selection.pairs]
-        pending_users = _pending_users(selection)
-        prefix_count = len(prefix)
+        positions = {message.id: index for index, message in enumerate(prefix)}
         model_spec = await _resolve_model(db, conv_id, settings)
 
-    # ---- 生成：不持有数据库事务 ----
-    # shortcut: 一次处理全部批次，不限批、不续租；大 backlog 由 5.4 处理。
+    # ---- 生成：不持有数据库事务；单次最多处理 max_batches 批 ----
     budget = resolve_summary_budget(model_spec.context_window, settings)
+    max_batches = settings.ai_summary_max_batches_per_run
     llm = build_summary_llm(
         model_spec.code,
         api_key=model_spec.api_key,
@@ -347,12 +388,51 @@ async def _run(
         default_headers=model_spec.default_headers,
         max_output_tokens=budget.max_output_tokens,
     )
+    # 先规划再切片；生成器对 turns[:processed] 重新规划的批次与这里一致（贪心前缀）
+    candidate = turns[: max_batches * budget.max_turns]
+    batches = plan_summary_batches(candidate, budget)[:max_batches]
+    processed = sum(len(batch.turns) for batch in batches)
+
+    # 提交边界：最后一个已处理 Turn 的 assistant；boundary 之后的消息留待下次
+    boundary = selection.pairs[processed - 1][1]
+    boundary_index = positions[boundary.id]
+    partial_count = boundary_index + 1
+    pending_before = tuple(
+        message
+        for message in selection.pending_users
+        if positions[message.id] < boundary_index
+    )
+    orphan_before = tuple(
+        message
+        for message in selection.orphan_assistants
+        if positions[message.id] < boundary_index
+    )
+    if 2 * processed + len(pending_before) + len(orphan_before) != partial_count:
+        raise SummaryInputError("coverage_mismatch")
+
+    async def _renew_lease(_index: int) -> None:
+        """每批 LLM 调用前续租；失败立即中止（不提交、不重试）。"""
+        async with AsyncSessionLocal() as renew_db:
+            renewed = await ConversationSummaryRepository(renew_db).renew_lease(
+                conv_id,
+                owner=owner,
+                now=utcnow(),
+                lease_seconds=settings.ai_summary_lease_seconds,
+            )
+            if renewed:
+                await renew_db.commit()
+            else:
+                await renew_db.rollback()
+        if not renewed:
+            raise SummaryLeaseLostError(conv_id)
+
     result = await generate_summary(
         llm,
         existing_summary or None,
-        turns,
+        turns[:processed],
         budget,
-        pending_users=pending_users,
+        pending_users=_pending_users(pending_before),
+        before_batch=_renew_lease,
     )
 
     # ---- 原子提交摘要 + 游标（新短事务）----
@@ -365,8 +445,8 @@ async def _run(
             owner=owner,
             expected_version=version,
             summary_content=result.summary,
-            covered_through_message_id=target_id,
-            covered_message_count=previous_count + prefix_count,
+            covered_through_message_id=boundary.id,
+            covered_message_count=previous_count + partial_count,
             summary_token_count=result.summary_token_count,
             now=utcnow(),
         )
@@ -401,30 +481,45 @@ async def _run(
                 conversation_id=conv_id,
             ).exception("摘要续跑入队失败 conversation={}", conv_id)
 
+    if orphan_before:
+        logger.bind(
+            event="ai_summary.orphan_assistants_skipped",
+            conversation_id=conv_id,
+            skipped_orphan_assistant_count=len(orphan_before),
+        ).warning("孤立 assistant 无配对 user，不进入摘要，仅计入覆盖")
+
     logger.bind(
         event="ai_summary.committed",
         conversation_id=conv_id,
         batch_count=result.batch_count,
+        max_batches_per_run=max_batches,
         total_tokens=result.usage.total_tokens,
         estimated=result.usage.estimated,
-        covered_message_count=previous_count + prefix_count,
-        pair_count=len(selection.pairs),
-        pending_user_count=len(selection.pending_users),
-        orphan_assistant_count=len(selection.orphan_assistants),
+        covered_message_count=previous_count + partial_count,
+        processed_pair_count=processed,
+        pending_user_count=len(pending_before),
+        skipped_orphan_assistant_count=len(orphan_before),
+        unprocessed_message_count=len(prefix) - partial_count,
     ).info(
-        "摘要提交成功 conversation={} batches={} pairs={} pending={} orphan={}",
+        "摘要提交成功 conversation={} batches={} pairs={} pending={} orphan={} "
+        "unprocessed={}",
         conv_id,
         result.batch_count,
-        len(selection.pairs),
-        len(selection.pending_users),
-        len(selection.orphan_assistants),
+        processed,
+        len(pending_before),
+        len(orphan_before),
+        len(prefix) - partial_count,
     )
     return {
         "ok": True,
         "batch_count": result.batch_count,
         "total_tokens": result.usage.total_tokens,
         "estimated": result.usage.estimated,
-        "covered_message_count": previous_count + prefix_count,
+        "covered_message_count": previous_count + partial_count,
+        "processed_pair_count": processed,
+        "pending_user_count": len(pending_before),
+        "skipped_orphan_assistant_count": len(orphan_before),
+        "unprocessed_message_count": len(prefix) - partial_count,
     }
 
 
@@ -450,6 +545,11 @@ async def run_summary_task(ctx: dict, conversation_id: str) -> dict:
         )
     except Retry:
         raise
+    except SummaryLeaseLostError:
+        logger.bind(
+            event="ai_summary.lease_lost", conversation_id=conv_id
+        ).warning("摘要续租失败，已中止且不提交 conversation={}", conv_id)
+        return {"ok": False, "skipped": "lease_lost"}
     except (SummaryBudgetError, SummaryInputError, SummaryOutputInvalidError) as exc:
         await _mark_failed_if_possible(
             conv_id, owner=owner, state=state, exc=exc
@@ -469,3 +569,42 @@ async def run_summary_task(ctx: dict, conversation_id: str) -> dict:
             conv_id, owner=owner, state=state, exc=exc
         )
         return {"ok": False, "reason": type(exc).__name__}
+
+
+async def recover_stale_summaries() -> int:
+    """巡检遗留 RUNNING 与丢失入队的 PENDING，并补入队；返回入队数。"""
+    settings = get_settings()
+    if not settings.ai_summary_enabled:
+        return 0
+
+    now = utcnow()
+    async with AsyncSessionLocal() as db:
+        conv_ids = await ConversationSummaryRepository(db).recover_stale(
+            now=now,
+            pending_before=now - timedelta(seconds=settings.ai_summary_lease_seconds),
+            limit=_RECOVER_BATCH,
+        )
+        await db.commit()
+
+    enqueued = 0
+    if conv_ids:
+        from app.tasks.worker import enqueue_job
+
+        for conv_id in conv_ids:
+            try:
+                await enqueue_job("summarize_conversation", conv_id.hex)
+            except Exception:  # noqa: BLE001 - Redis 不可用时留待下一轮巡检
+                logger.bind(
+                    event="ai_summary.recover_enqueue_failed",
+                    conversation_id=conv_id,
+                    candidates=len(conv_ids),
+                ).exception("摘要巡检补入队失败，中止本轮 conversation={}", conv_id)
+                break
+            enqueued += 1
+
+    logger.bind(
+        event="ai_summary.recovered",
+        candidates=len(conv_ids),
+        enqueued=enqueued,
+    ).info("摘要巡检完成 candidates={} enqueued={}", len(conv_ids), enqueued)
+    return enqueued

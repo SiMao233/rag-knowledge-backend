@@ -6,7 +6,7 @@
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -478,11 +478,15 @@ async def generate_summary(
     counter: TokenCounter | None = None,
     *,
     pending_users: Sequence[SummaryMessage] = (),
+    before_batch: Callable[[int], Awaitable[None]] | None = None,
 ) -> SummaryResult:
     """按批次串行生成完整摘要；任一批失败即抛出，不返回部分结果。
 
     ``pending_users`` 是未完成请求（孤立 user / 被覆盖的旧 user），只追加到
     最后一个批次的 prompt；它们不参与完整 Turn 校验与分批。
+
+    ``before_batch`` 在每批 LLM 调用前执行（Worker 用它续租）；回调抛异常时
+    立即中止、不返回部分结果。回调位于 LLM 异常包装之外，异常类型不会被改写。
     """
     counter = counter or default_token_counter()
     if llm is None:
@@ -495,6 +499,8 @@ async def generate_summary(
     usage = SummaryUsage()
 
     for index, batch in enumerate(batches):
+        if before_batch is not None:
+            await before_batch(index)
         batch_pending = pending_users if index == len(batches) - 1 else ()
         prompt = build_summary_prompt(summary or None, batch.turns, batch_pending)
         request_tokens = counter.count_request(

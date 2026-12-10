@@ -1,6 +1,7 @@
 """阶段 5.1：Conversation Summary 模型、位置比较、租约判定与游标切分。"""
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from sqlalchemy import UniqueConstraint
@@ -356,3 +357,142 @@ async def test_request_does_not_regress_requested_target(monkeypatch) -> None:
     outcome = await repo.request(conversation_id, target_message_id=older)
     assert outcome is SummaryRequestOutcome.STALE_TARGET
     assert record.requested_through_message_id == newer
+
+
+# ---- 阶段 5.4：遗留状态巡检 ----
+
+
+class _RowsResult:
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+    def all(self):
+        return self.rows
+
+
+class _UpdateResult:
+    def __init__(self, rowcount: int) -> None:
+        self.rowcount = rowcount
+
+
+class _RecoverSession:
+    """首次 execute 返回候选行，后续 execute 返回 UPDATE rowcount。"""
+
+    def __init__(self, rows, rowcounts=()) -> None:
+        self.rows = rows
+        self.rowcounts = list(rowcounts)
+        self.statements = []
+        self._selected = False
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        if not self._selected:
+            self._selected = True
+            return _RowsResult(self.rows)
+        return _UpdateResult(self.rowcounts.pop(0))
+
+
+def _candidate(*, status: str, conversation_id: UUID, requested=None):
+    return SimpleNamespace(
+        id=uuid4(),
+        conversation_id=conversation_id,
+        status=status,
+        requested_through_message_id=requested,
+    )
+
+
+async def test_recover_stale_expired_running_with_requested_becomes_pending() -> None:
+    conv_id = uuid4()
+    session = _RecoverSession(
+        [
+            _candidate(
+                status=SummaryStatus.RUNNING.value,
+                conversation_id=conv_id,
+                requested=uuid4(),
+            )
+        ],
+        rowcounts=[1],
+    )
+    repo = ConversationSummaryRepository(session)
+
+    recovered = await repo.recover_stale(
+        now=NOW, pending_before=NOW - timedelta(seconds=330), limit=100
+    )
+
+    assert recovered == [conv_id]
+    select_sql = str(session.statements[0])
+    assert "ai_conversation_summary.status" in select_sql
+    assert "lease_expires_at" in select_sql
+    assert "LIMIT" in select_sql.upper()
+
+    update_stmt = session.statements[1]
+    update_sql = str(update_stmt)
+    assert "ai_conversation_summary.status" in update_sql
+    assert "lease_expires_at" in update_sql
+    params = update_stmt.compile().params
+    assert params["lease_owner"] is None
+    assert params["last_error"] == "lease_expired"
+    assert SummaryStatus.PENDING.value in params.values()
+    assert SummaryStatus.FAILED.value in params.values()
+
+
+async def test_recover_stale_expired_running_without_requested_not_enqueued() -> None:
+    conv_id = uuid4()
+    session = _RecoverSession(
+        [_candidate(status=SummaryStatus.RUNNING.value, conversation_id=conv_id)],
+        rowcounts=[1],
+    )
+    repo = ConversationSummaryRepository(session)
+
+    recovered = await repo.recover_stale(
+        now=NOW, pending_before=NOW - timedelta(seconds=330), limit=100
+    )
+
+    assert recovered == []
+    params = session.statements[1].compile().params
+    assert params["last_error"] == "lease_expired"
+    assert SummaryStatus.FAILED.value in params.values()
+
+
+async def test_recover_stale_skips_when_conditional_update_loses_race() -> None:
+    conv_id = uuid4()
+    session = _RecoverSession(
+        [
+            _candidate(
+                status=SummaryStatus.RUNNING.value,
+                conversation_id=conv_id,
+                requested=uuid4(),
+            )
+        ],
+        rowcounts=[0],
+    )
+    repo = ConversationSummaryRepository(session)
+
+    recovered = await repo.recover_stale(
+        now=NOW, pending_before=NOW - timedelta(seconds=330), limit=100
+    )
+
+    assert recovered == []
+
+
+async def test_recover_stale_collects_stale_pending_without_writing() -> None:
+    conv_id = uuid4()
+    session = _RecoverSession(
+        [
+            _candidate(
+                status=SummaryStatus.PENDING.value,
+                conversation_id=conv_id,
+                requested=uuid4(),
+            )
+        ]
+    )
+    repo = ConversationSummaryRepository(session)
+
+    recovered = await repo.recover_stale(
+        now=NOW, pending_before=NOW - timedelta(seconds=330), limit=100
+    )
+
+    assert recovered == [conv_id]
+    # 只有候选查询，没有 UPDATE
+    assert len(session.statements) == 1
+    assert "update_time" in str(session.statements[0])

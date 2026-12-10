@@ -9,6 +9,7 @@
 | --- | --- | --- |
 | `process_document` | `knowledge/service.py`（上传 / 重试接口） | 解析 → 结构感知切分 → embedding → Qdrant / MySQL 双写 |
 | `summarize_conversation` | `ai/summarization/trigger.py`（聊天落库后） | 会话增量摘要：取租约 → 生成 → 原子提交摘要与游标 |
+| `recover_ai_summaries`（cron） | `WorkerSettings.cron_jobs`（每 5 分钟） | 巡检遗留 `RUNNING` / 丢失入队的 `PENDING` 摘要并补入队 |
 
 ## 启动
 
@@ -34,8 +35,10 @@ uv run arq app.tasks.worker.WorkerSettings
    `enqueue_job(...)` 入队；业务模块请**延迟导入**，避免 worker 启动时的循环依赖。
 5. **僵尸任务**：worker 被 SIGKILL 等无法执行兜底逻辑的场景，由 `_is_stale_parsing()`
    按 `INDEX_STALE_MINUTES`（默认 15 分钟）判定并允许重试。
+6. **摘要任务有界**：单次最多处理 `ai_summary_max_batches_per_run` 批，批次间续租；消息加载
+   必须传 `limit`，不要改成无界查询。遗留状态由 `recover_ai_summaries` cron 恢复。
 
 ## 规划
 
-- **定时任务**：缓存预热、数据同步、报表生成等（`WorkerSettings.cron_jobs` 已预留）
+- **定时任务**：当前已用于审计巡检/清理与摘要巡检（`WorkerSettings.cron_jobs`），后续可扩展缓存预热、数据同步、报表生成等
 - **更多异步任务**：批量重索引、评测任务等

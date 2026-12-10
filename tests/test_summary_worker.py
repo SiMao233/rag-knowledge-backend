@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.modules.ai.model import AiMessage
 from app.modules.ai.summarization import service
 from app.modules.ai.summarization.generator import (
+    SummaryBatch,
     SummaryConfigError,
     SummaryConfigReason,
     SummaryInputError,
@@ -298,6 +299,11 @@ class _FakeSummaryRepo:
         _WORKER["acquire_kwargs"] = kwargs
         return _WORKER["acquire"]
 
+    async def renew_lease(self, conv_id: UUID, **kwargs) -> bool:
+        _WORKER["calls"].append("renew_lease")
+        _WORKER["renew_kwargs"].append(kwargs)
+        return _WORKER["renew"]
+
     async def commit_summary(self, conv_id: UUID, **kwargs) -> bool:
         _WORKER["calls"].append("commit_summary")
         _WORKER["commit_kwargs"] = kwargs
@@ -310,14 +316,23 @@ class _FakeSummaryRepo:
         _WORKER["mark_failed_kwargs"] = kwargs
         return _WORKER["mark_failed"]
 
+    async def recover_stale(self, **kwargs) -> list[UUID]:
+        _WORKER["calls"].append("recover_stale")
+        _WORKER["recover_kwargs"] = kwargs
+        return list(_WORKER["recover_ids"])
+
 
 class _FakeMessageRepo:
     def __init__(self, db) -> None:
         pass
 
-    async def list_after(self, conv_id: UUID, cursor_message_id):
+    async def list_after(self, conv_id: UUID, cursor_message_id, *, limit=None):
         _WORKER["calls"].append("list_after")
-        return _WORKER["messages"]
+        _WORKER["list_limits"].append(limit)
+        messages = _WORKER["messages"]
+        if messages is None or limit is None:
+            return messages
+        return messages[:limit]
 
 
 async def _fake_resolve(db, conv_id, settings):
@@ -338,6 +353,10 @@ async def _fake_generate(llm, existing_summary, turns, budget, **kwargs):
         "turns": turns,
         "pending_users": kwargs.get("pending_users"),
     }
+    before_batch = kwargs.get("before_batch")
+    if before_batch is not None:
+        for index in range(_WORKER["batch_calls"]):
+            await before_batch(index)
     if _WORKER["generate_error"] is not None:
         raise _WORKER["generate_error"]
     return SummaryResult(
@@ -346,6 +365,15 @@ async def _fake_generate(llm, existing_summary, turns, budget, **kwargs):
         batch_count=1,
         usage=SummaryUsage(total_tokens=10, estimated=False),
     )
+
+
+def _fake_plan_batches(turns, budget, counter=None) -> list[SummaryBatch]:
+    size = _WORKER["batch_size"]
+    items = list(turns)
+    return [
+        SummaryBatch(tuple(items[index : index + size]), 0)
+        for index in range(0, len(items), size)
+    ]
 
 
 async def _fake_enqueue(name, *args):
@@ -362,8 +390,9 @@ def _patch_worker(monkeypatch) -> None:
     monkeypatch.setattr(
         service,
         "resolve_summary_budget",
-        lambda window, settings: SimpleNamespace(max_output_tokens=128),
+        lambda window, settings: SimpleNamespace(max_output_tokens=128, max_turns=20),
     )
+    monkeypatch.setattr(service, "plan_summary_batches", _fake_plan_batches)
     monkeypatch.setattr(service, "build_summary_llm", lambda *args, **kwargs: object())
     monkeypatch.setattr(service, "generate_summary", _fake_generate)
     monkeypatch.setattr(service, "get_settings", lambda: _WORKER["settings"])
@@ -384,12 +413,19 @@ def _reset_worker() -> None:
             "acquire": True,
             "commit": True,
             "mark_failed": True,
+            "renew": True,
+            "batch_size": 99,
+            "batch_calls": 1,
+            "recover_ids": [],
             "generate_error": None,
             "model_error": None,
             "enqueue_error": None,
             "calls": [],
             "get_ids": [],
             "enqueued": [],
+            "list_limits": [],
+            "renew_kwargs": [],
+            "recover_kwargs": None,
             "generate_kwargs": None,
             "commit_kwargs": None,
             "mark_failed_kwargs": None,
@@ -529,6 +565,9 @@ async def test_run_summary_task_counts_orphan_assistant_without_passing_it(
     _WORKER["messages"] = [orphan, user, assistant]
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result["covered_message_count"] == 3
+    assert result["processed_pair_count"] == 1
+    assert result["skipped_orphan_assistant_count"] == 1
+    assert result["unprocessed_message_count"] == 0
     assert len(_WORKER["generate_kwargs"]["turns"]) == 1
     assert _WORKER["generate_kwargs"]["pending_users"] == ()
 
@@ -673,6 +712,9 @@ async def test_run_summary_task_passes_pending_users(monkeypatch) -> None:
     _WORKER["messages"] = [failed, user, assistant]
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result["covered_message_count"] == 3
+    assert result["processed_pair_count"] == 1
+    assert result["pending_user_count"] == 1
+    assert result["unprocessed_message_count"] == 0
     pending = _WORKER["generate_kwargs"]["pending_users"]
     assert len(pending) == 1
     assert pending[0].content == "failed"
@@ -684,3 +726,205 @@ async def test_run_summary_task_swallows_followup_enqueue_error(monkeypatch) -> 
     _WORKER["enqueue_error"] = RuntimeError("redis down")
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result["ok"] is True
+
+
+# ---- 4. 阶段 5.4：批次上限、部分提交、续租与巡检 ----
+
+
+async def test_run_summary_task_limits_batches_and_commits_boundary(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(ai_summary_max_batches_per_run=2)
+    _WORKER["batch_size"] = 1
+    _WORKER["batch_calls"] = 2
+    pairs = _pairs(4)
+    messages = [message for pair in pairs for message in pair]
+    target = messages[-1].id
+    boundary = messages[3].id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.PENDING.value,
+        target=target,
+        covered=boundary,
+        content="S",
+        count=4,
+        version=4,
+    )
+    _WORKER["messages"] = messages
+
+    result = await service.run_summary_task({"job_id": "job-cap"}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert result["processed_pair_count"] == 2
+    assert result["covered_message_count"] == 4
+    assert result["unprocessed_message_count"] == 4
+    assert len(_WORKER["generate_kwargs"]["turns"]) == 2
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == boundary
+    assert _WORKER["commit_kwargs"]["covered_message_count"] == 4
+    assert _WORKER["enqueued"] == [("summarize_conversation", (CONV_ID.hex,))]
+    assert len(_WORKER["renew_kwargs"]) == 2
+
+
+async def test_run_summary_task_target_beyond_window_processes_window(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(
+        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
+    )
+    pairs = _pairs(3)
+    messages = [message for pair in pairs for message in pair]
+    target = messages[-1].id
+    boundary = messages[1].id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.PENDING.value,
+        target=target,
+        covered=boundary,
+        content="S",
+        count=2,
+        version=4,
+    )
+    _WORKER["messages"] = messages
+    _WORKER["batch_size"] = 1
+    _WORKER["batch_calls"] = 1
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert result["covered_message_count"] == 2
+    assert _WORKER["list_limits"] == [4]
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == boundary
+    assert _WORKER["enqueued"] == [("summarize_conversation", (CONV_ID.hex,))]
+
+
+async def test_run_summary_task_no_complete_turns_does_not_load_unbounded(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(
+        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
+    )
+    messages = [_message("assistant", f"a{index}") for index in range(4)]
+    _WORKER["record"] = _record(target=messages[-1].id)
+    _WORKER["messages"] = messages
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "no_complete_turns"}
+    assert _WORKER["list_limits"] == [4]
+    assert "commit_summary" not in _WORKER["calls"]
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_passes_only_pending_users_before_boundary(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(
+        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
+    )
+    superseded = _message("user", "superseded")
+    user = _message("user", "paired")
+    assistant = _message("assistant", "answer")
+    trailing = _message("user", "trailing")
+    target = uuid4()  # 目标在窗口之后
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.PENDING.value,
+        target=target,
+        covered=assistant.id,
+        content="S",
+        count=3,
+        version=4,
+    )
+    _WORKER["messages"] = [superseded, user, assistant, trailing]
+    _WORKER["batch_size"] = 1
+    _WORKER["batch_calls"] = 1
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert result["covered_message_count"] == 3
+    assert result["pending_user_count"] == 1
+    assert result["unprocessed_message_count"] == 1
+    pending = _WORKER["generate_kwargs"]["pending_users"]
+    assert [message.content for message in pending] == ["superseded"]
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == assistant.id
+
+
+async def test_run_summary_task_renews_lease_between_batches(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(ai_summary_max_batches_per_run=2)
+    _WORKER["batch_size"] = 1
+    _WORKER["batch_calls"] = 2
+    pairs = _pairs(2)
+    messages = [message for pair in pairs for message in pair]
+    target = messages[-1].id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.IDLE.value,
+        covered=target,
+        content="S",
+        count=4,
+        version=4,
+    )
+    _WORKER["messages"] = messages
+
+    result = await service.run_summary_task({"job_id": "job-renew"}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert len(_WORKER["renew_kwargs"]) == 2
+    assert all(
+        kwargs["owner"] == "summary:job-renew" for kwargs in _WORKER["renew_kwargs"]
+    )
+    assert _WORKER["calls"].count("renew_lease") == 2
+
+
+async def test_run_summary_task_renew_failure_aborts_without_commit(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["renew"] = False
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result == {"ok": False, "skipped": "lease_lost"}
+    assert "commit_summary" not in _WORKER["calls"]
+    assert "mark_failed" not in _WORKER["calls"]
+    assert _WORKER["enqueued"] == []
+
+
+async def test_recover_stale_summaries_disabled(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(ai_summary_enabled=False)
+
+    assert await service.recover_stale_summaries() == 0
+    assert _WORKER["calls"] == []
+    assert _WORKER["enqueued"] == []
+
+
+async def test_recover_stale_summaries_enqueues_candidates(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    ids = [uuid4(), uuid4()]
+    _WORKER["recover_ids"] = ids
+
+    assert await service.recover_stale_summaries() == 2
+
+    assert "recover_stale" in _WORKER["calls"]
+    assert _WORKER["recover_kwargs"]["limit"] == 100
+    assert _WORKER["recover_kwargs"]["now"] > _WORKER["recover_kwargs"]["pending_before"]
+    assert _WORKER["enqueued"] == [
+        ("summarize_conversation", (conv_id.hex,)) for conv_id in ids
+    ]
+
+
+async def test_recover_stale_summaries_stops_on_enqueue_error(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["recover_ids"] = [uuid4(), uuid4()]
+    _WORKER["enqueue_error"] = RuntimeError("redis down")
+
+    assert await service.recover_stale_summaries() == 0
+    assert _WORKER["enqueued"] == []

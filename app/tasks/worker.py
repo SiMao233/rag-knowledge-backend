@@ -8,6 +8,7 @@
 当前注册的任务：
 - `process_document`：后台处理知识库文档（解析 → 切分 → embedding → 写 Qdrant → 双写 MySQL）。
 - `summarize_conversation`：会话增量摘要（增量消息 → LLM → 原子提交摘要与游标）。
+- `recover_ai_summaries`（cron）：巡检遗留 RUNNING / 丢失入队的摘要记录并补入队。
 """
 
 from zoneinfo import ZoneInfo
@@ -76,6 +77,13 @@ async def cleanup_ai_chat_audit(ctx: dict) -> int:
     return await cleanup_expired()
 
 
+async def recover_ai_summaries(ctx: dict) -> int:
+    """巡检遗留 RUNNING / 丢失入队的摘要记录并补入队。"""
+    from app.modules.ai.summarization.service import recover_stale_summaries
+
+    return await recover_stale_summaries()
+
+
 class WorkerSettings:
     """ARQ Worker 配置。"""
 
@@ -97,6 +105,12 @@ class WorkerSettings:
     cron_jobs = [
         # 每 10 分钟巡检一次遗留 running 记录
         cron(reconcile_ai_chat_audit, minute={0, 10, 20, 30, 40, 50}, timeout=60),
+        # 每 5 分钟巡检一次遗留摘要（与审计的 0/10 分错开）
+        cron(
+            recover_ai_summaries,
+            minute={2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57},
+            timeout=60,
+        ),
         # 每日 03:00（Asia/Shanghai）清理过期审计
         cron(cleanup_ai_chat_audit, hour=3, minute=0, timeout=300),
     ]

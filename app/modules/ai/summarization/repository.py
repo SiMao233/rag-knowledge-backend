@@ -10,7 +10,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -264,6 +264,83 @@ class ConversationSummaryRepository(BaseRepository):
         record.lease_expires_at = None
         await self.db.flush()
         return True
+
+    async def recover_stale(
+        self, *, now: datetime, pending_before: datetime, limit: int
+    ) -> list[UUID]:
+        """巡检遗留 RUNNING 与丢失入队的 PENDING，返回需要补入队的会话。
+
+        用列查询 + 条件 UPDATE 重校验，不做 ``FOR UPDATE``：表上没有
+        status/lease 索引，锁定扫描会阻塞无关会话；重复入队由 acquire_lease
+        的 CAS 吸收。恢复不动 summary_version 与 requested。
+
+        shortcut: 无 (status, lease_expires_at) 索引，表规模大或巡检变慢时
+        再补 migration。
+        """
+        stmt = (
+            select(
+                AiConversationSummary.id,
+                AiConversationSummary.conversation_id,
+                AiConversationSummary.status,
+                AiConversationSummary.requested_through_message_id,
+            )
+            .where(
+                or_(
+                    and_(
+                        AiConversationSummary.status == SummaryStatus.RUNNING.value,
+                        or_(
+                            AiConversationSummary.lease_expires_at.is_(None),
+                            AiConversationSummary.lease_expires_at <= now,
+                        ),
+                    ),
+                    and_(
+                        AiConversationSummary.status == SummaryStatus.PENDING.value,
+                        AiConversationSummary.requested_through_message_id.is_not(None),
+                        AiConversationSummary.update_time < pending_before,
+                    ),
+                )
+            )
+            .order_by(AiConversationSummary.update_time.asc())
+            .limit(limit)
+        )
+        rows = (await self.db.execute(stmt)).all()
+
+        enqueue_ids: list[UUID] = []
+        for row in rows:
+            if row.status == SummaryStatus.PENDING.value:
+                enqueue_ids.append(row.conversation_id)
+                continue
+
+            # RUNNING：UPDATE 再次校验状态与租约，避免覆盖刚续租/刚提交的 Worker
+            result = await self.db.execute(
+                update(AiConversationSummary)
+                .where(
+                    AiConversationSummary.id == row.id,
+                    AiConversationSummary.status == SummaryStatus.RUNNING.value,
+                    or_(
+                        AiConversationSummary.lease_expires_at.is_(None),
+                        AiConversationSummary.lease_expires_at <= now,
+                    ),
+                )
+                .values(
+                    status=case(
+                        (
+                            AiConversationSummary.requested_through_message_id.is_not(
+                                None
+                            ),
+                            SummaryStatus.PENDING.value,
+                        ),
+                        else_=SummaryStatus.FAILED.value,
+                    ),
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    last_error="lease_expired",
+                )
+            )
+            # row 是查询时的快照；has_pending 用于入队决策，丢一次由下一轮巡检补上
+            if result.rowcount == 1 and row.requested_through_message_id is not None:
+                enqueue_ids.append(row.conversation_id)
+        return enqueue_ids
 
     # ---- 内部：位置解析与行锁 ----
 

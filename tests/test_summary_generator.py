@@ -471,6 +471,49 @@ async def test_invalid_output_does_not_return_partial_result() -> None:
         await generate_summary(llm, None, [_turn()], _budget())
 
 
+async def test_before_batch_called_before_each_llm_call() -> None:
+    counter = FixedTextCounter()
+    llm = FakeSummaryLlm()
+    calls: list[str] = []
+
+    async def before_batch(index: int) -> None:
+        calls.append(f"hook:{index}:{len(llm.calls)}")
+
+    await generate_summary(
+        llm,
+        None,
+        [_turn(), _turn()],
+        _budget(history_budget=108),
+        counter,
+        before_batch=before_batch,
+    )
+    assert calls == ["hook:0:0", "hook:1:1"]
+    assert len(llm.calls) == 2
+
+
+async def test_before_batch_error_aborts_without_partial_result() -> None:
+    counter = FixedTextCounter()
+    llm = FakeSummaryLlm()
+    seen: list[int] = []
+
+    async def before_batch(index: int) -> None:
+        seen.append(index)
+        if index == 1:
+            raise RuntimeError("lease lost")
+
+    with pytest.raises(RuntimeError, match="lease lost"):
+        await generate_summary(
+            llm,
+            None,
+            [_turn(), _turn()],
+            _budget(history_budget=108),
+            counter,
+            before_batch=before_batch,
+        )
+    assert seen == [0, 1]
+    assert len(llm.calls) == 1
+
+
 # ---- 7. 输出校验 ----
 
 
@@ -621,6 +664,7 @@ def test_build_summary_llm_uses_independent_budget() -> None:
         "ai_summary_reserve_tokens",
         "ai_summary_max_input_tokens",
         "ai_summary_batch_max_turns",
+        "ai_summary_max_batches_per_run",
         "ai_summary_result_max_tokens",
         "ai_summary_result_max_chars",
     ],

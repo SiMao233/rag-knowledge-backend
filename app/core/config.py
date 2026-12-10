@@ -163,6 +163,8 @@ class Settings(BaseSettings):
     ai_summary_max_input_tokens: int = Field(default=16000, gt=0)
     # 单批最大完整 Turn 数
     ai_summary_batch_max_turns: int = Field(default=20, gt=0)
+    # 单次 Worker 最多处理批次数；与 ai_request_timeout 相乘应小于 job_timeout=300
+    ai_summary_max_batches_per_run: int = Field(default=4, gt=0)
     # 结构化 result 旁路的独立上限（仅 output 为空时使用；超限直接失败，不截断）
     ai_summary_result_max_tokens: int = Field(default=1024, gt=0)
     ai_summary_result_max_chars: int = Field(default=4096, gt=0)
