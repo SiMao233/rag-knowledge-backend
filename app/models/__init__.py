@@ -10,6 +10,9 @@ from app.modules.ai.audit.model import AiChatAudit
 # AI 会话
 from app.modules.ai.model import AiConversation, AiMessage
 
+# AI 会话摘要
+from app.modules.ai.summarization.model import AiConversationSummary
+
 # 文件
 from app.modules.file.model import SysFile
 
@@ -49,6 +52,7 @@ __all__ = [
     "AgentVersion",
     "AiConversation",
     "AiMessage",
+    "AiConversationSummary",
     "AiChatAudit",
     "AiUsageRecord",
 ]

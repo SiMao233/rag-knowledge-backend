@@ -854,6 +854,11 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                     trace_id=ctx.trace_id,
                     conversation_id=ctx.conv_id,
                 ).warning("AI 流式对话正常结束但正文为空 rid={}", ctx.request_id)
+            # 摘要触发是旁路能力：默认关闭，最长等待 1 秒，失败只记日志
+            if finish_reason in (FINISH_STOP, FINISH_ABSTAIN):
+                from app.modules.ai.summarization.trigger import trigger_summary_safely
+
+                await trigger_summary_safely(ctx.conv_id, message_id)
     reasoning_text = "".join(reasoning_parts)
     answer_text = "".join(parts)
     yield _emit(

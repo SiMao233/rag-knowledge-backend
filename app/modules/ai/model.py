@@ -4,12 +4,17 @@
 对话记录落库，支持多轮记忆与历史查询。
 """
 
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, TimestampMixin
+
+# 摘要游标依赖同秒内消息的稳定先后顺序：MySQL 下用微秒精度，排序再加 id 兜底
+_MESSAGE_CREATE_TIME = DateTime().with_variant(MYSQL_DATETIME(fsp=6), "mysql")
 
 
 class AiConversation(TimestampMixin, Base):
@@ -40,6 +45,13 @@ class AiMessage(TimestampMixin, Base):
     """会话内消息。"""
 
     __tablename__ = "ai_message"
+
+    # 覆盖 TimestampMixin：仅 create_time 需要微秒精度（update_time 保持秒级）
+    create_time: Mapped[datetime] = mapped_column(
+        _MESSAGE_CREATE_TIME,
+        default=lambda: datetime.now(UTC),
+        nullable=False,
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
 

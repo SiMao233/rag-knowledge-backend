@@ -154,6 +154,34 @@ class Settings(BaseSettings):
     ai_audit_cleanup_batch: int = Field(default=500, gt=0)
     ai_audit_cleanup_max_batches: int = Field(default=20, gt=0)
 
+    # ---- AI 会话摘要（ai_conversation_summary；阶段 5.2：摘要生成）----
+    # 摘要输出上限；推理模型的 reasoning token 与正文共用该预算
+    ai_summary_max_output_tokens: int = Field(default=2048, gt=0)
+    # 窗口安全余量（估算误差与协议开销）
+    ai_summary_reserve_tokens: int = Field(default=1024, gt=0)
+    # 摘要输入硬上限；与模型窗口取较小值
+    ai_summary_max_input_tokens: int = Field(default=16000, gt=0)
+    # 单批最大完整 Turn 数
+    ai_summary_batch_max_turns: int = Field(default=20, gt=0)
+    # 结构化 result 旁路的独立上限（仅 output 为空时使用；超限直接失败，不截断）
+    ai_summary_result_max_tokens: int = Field(default=1024, gt=0)
+    ai_summary_result_max_chars: int = Field(default=4096, gt=0)
+
+    # ---- AI 会话摘要触发 / Worker（阶段 5.3）----
+    # 总开关；默认关闭，验证后再开启
+    ai_summary_enabled: bool = False
+    # 未摘要完整 Turn 达到该值或 Token 达到阈值即触发（OR）
+    ai_summary_trigger_tokens: int = Field(default=6000, gt=0)
+    ai_summary_trigger_turns: int = Field(default=6, gt=0)
+    # 始终保留最近 N 轮不摘要（0 表示全部可摘要）
+    ai_summary_keep_recent_turns: int = Field(default=2, ge=0)
+    # Worker 租约时长（秒）；需高于 job_timeout=300，但不等于任务完成保证
+    ai_summary_lease_seconds: int = Field(default=330, gt=0)
+    # 聊天落库后触发的最长等待（毫秒）
+    ai_summary_trigger_timeout_ms: int = Field(default=1000, gt=0)
+    # ARQ 最大尝试次数（1 = 不重试）
+    ai_summary_max_tries: int = Field(default=2, gt=0)
+
     # ---- 联网搜索（web_search 工具）----
     # 搜索服务 API Key（Tavily / 阿里云百炼 / 博查等，.env 注入，勿硬编码）
     web_search_api_key: str = ""

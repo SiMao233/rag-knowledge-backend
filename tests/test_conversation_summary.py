@@ -1,0 +1,358 @@
+"""阶段 5.1：Conversation Summary 模型、位置比较、租约判定与游标切分。"""
+
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import UniqueConstraint
+from sqlalchemy.dialects import mysql
+
+from app.modules.ai.chat.context.summary import split_by_cursor
+from app.modules.ai.model import AiMessage
+from app.modules.ai.summarization.model import (
+    AiConversationSummary,
+    SummaryRequestOutcome,
+    SummaryStatus,
+)
+from app.modules.ai.summarization.repository import (
+    ConversationSummaryRepository,
+    can_acquire_lease,
+    can_renew_lease,
+    can_write,
+    is_after,
+)
+
+NOW = datetime(2026, 1, 1, 12, 0, 0)
+
+
+def _record(**overrides) -> AiConversationSummary:
+    values = {
+        "conversation_id": uuid4(),
+        "summary_version": 3,
+        "status": SummaryStatus.IDLE.value,
+        "lease_owner": None,
+        "lease_expires_at": None,
+    }
+    values.update(overrides)
+    return AiConversationSummary(**values)
+
+
+# ---- ORM 约束与类型 ----
+
+
+def test_summary_has_unique_conversation_constraint() -> None:
+    names = {
+        constraint.name
+        for constraint in AiConversationSummary.__table__.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert "uq_ai_conversation_summary_conversation" in names
+
+
+def test_conversation_id_cascades_from_conversation() -> None:
+    (foreign_key,) = AiConversationSummary.__table__.c.conversation_id.foreign_keys
+    assert foreign_key.column.table.name == "ai_conversation"
+    assert foreign_key.ondelete == "CASCADE"
+
+
+def test_summary_content_uses_mediumtext_on_mysql() -> None:
+    column_type = AiConversationSummary.__table__.c.summary_content.type
+    assert isinstance(column_type.dialect_impl(mysql.dialect()), mysql.MEDIUMTEXT)
+
+
+def test_summary_column_defaults() -> None:
+    columns = AiConversationSummary.__table__.c
+    assert columns.summary_content.default.arg == ""
+    assert columns.summary_version.default.arg == 0
+    assert columns.covered_message_count.default.arg == 0
+    assert columns.summary_token_count.default.arg == 0
+    assert columns.status.default.arg == SummaryStatus.IDLE.value
+
+
+def test_message_create_time_uses_microseconds_on_mysql() -> None:
+    column_type = AiMessage.__table__.c.create_time.type
+    implementation = column_type.dialect_impl(mysql.dialect())
+    assert isinstance(implementation, mysql.DATETIME)
+    assert implementation.fsp == 6
+
+
+def test_enum_values() -> None:
+    assert set(SummaryStatus.values()) == {"IDLE", "PENDING", "RUNNING", "FAILED"}
+    assert set(SummaryRequestOutcome.values()) == {
+        "requested",
+        "already_covered",
+        "stale_target",
+        "target_not_found",
+        "target_conversation_mismatch",
+        "summary_not_found",
+    }
+
+
+# ---- 位置比较 ----
+
+
+def test_is_after_orders_by_time_then_id() -> None:
+    t0 = datetime(2026, 1, 1, 0, 0, 0)
+    t1 = datetime(2026, 1, 1, 0, 0, 1)
+    low = UUID(int=1)
+    high = UUID(int=2)
+
+    assert is_after((t1, low), (t0, high))
+    assert not is_after((t0, high), (t1, low))
+    assert is_after((t0, high), (t0, low))
+    assert not is_after((t0, low), (t0, low))
+
+
+def test_is_after_handles_microseconds() -> None:
+    base = datetime(2026, 1, 1, 0, 0, 0)
+    micro = datetime(2026, 1, 1, 0, 0, 0, 500000)
+    message_id = uuid4()
+
+    assert is_after((micro, message_id), (base, message_id))
+
+
+def test_uuid_storage_preserves_python_order() -> None:
+    bind = AiMessage.__table__.c.id.type.bind_processor(mysql.dialect())
+    assert bind is not None
+    message_ids = [uuid4() for _ in range(32)]
+    assert [bind(value) for value in sorted(message_ids)] == sorted(
+        bind(value) for value in message_ids
+    )
+
+
+# ---- 租约判定 ----
+
+
+def test_acquire_lease_from_idle_pending_failed() -> None:
+    for status in (SummaryStatus.IDLE, SummaryStatus.PENDING, SummaryStatus.FAILED):
+        record = _record(status=status.value)
+        assert can_acquire_lease(record, owner="w1", expected_version=3, now=NOW)
+
+
+def test_acquire_lease_running_same_owner_with_active_lease() -> None:
+    record = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+    assert can_acquire_lease(record, owner="w1", expected_version=3, now=NOW)
+
+
+def test_acquire_lease_running_other_owner_with_active_lease_denied() -> None:
+    record = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+    assert not can_acquire_lease(record, owner="w2", expected_version=3, now=NOW)
+
+
+def test_acquire_lease_running_expired_lease_can_be_taken_over() -> None:
+    record = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW - timedelta(seconds=1),
+    )
+    assert can_acquire_lease(record, owner="w2", expected_version=3, now=NOW)
+    assert can_acquire_lease(record, owner="w1", expected_version=3, now=NOW)
+
+
+def test_acquire_lease_rejects_version_mismatch() -> None:
+    record = _record()
+    assert not can_acquire_lease(record, owner="w1", expected_version=2, now=NOW)
+
+
+def test_renew_lease_requires_active_lease() -> None:
+    active = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+    assert can_renew_lease(active, owner="w1", now=NOW)
+    assert not can_renew_lease(active, owner="w2", now=NOW)
+
+
+def test_renew_lease_rejects_expired_lease_even_for_same_owner() -> None:
+    expired = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW - timedelta(seconds=1),
+    )
+    assert not can_renew_lease(expired, owner="w1", now=NOW)
+
+
+def test_renew_lease_rejects_non_running_status() -> None:
+    record = _record(
+        status=SummaryStatus.IDLE.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+    assert not can_renew_lease(record, owner="w1", now=NOW)
+
+
+def test_write_requires_running_owner_version_and_active_lease() -> None:
+    active = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+    assert can_write(active, owner="w1", expected_version=3, now=NOW)
+    assert not can_write(active, owner="w2", expected_version=3, now=NOW)
+    assert not can_write(active, owner="w1", expected_version=2, now=NOW)
+
+
+def test_write_rejects_expired_lease_even_for_same_owner() -> None:
+    expired = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW - timedelta(seconds=1),
+    )
+    assert not can_write(expired, owner="w1", expected_version=3, now=NOW)
+
+
+# ---- 游标切分 ----
+
+
+class _Message:
+    def __init__(self, message_id: UUID) -> None:
+        self.id = message_id
+
+
+def test_split_without_cursor_returns_all_uncovered() -> None:
+    messages = [_Message(uuid4()) for _ in range(3)]
+    covered, remaining = split_by_cursor(messages, None)
+    assert covered == []
+    assert remaining == messages
+
+
+def test_split_includes_cursor_in_covered() -> None:
+    messages = [_Message(uuid4()) for _ in range(3)]
+    covered, remaining = split_by_cursor(messages, messages[1].id)
+    assert covered == messages[:2]
+    assert remaining == messages[2:]
+
+
+def test_split_at_tail_leaves_nothing_uncovered() -> None:
+    messages = [_Message(uuid4()) for _ in range(2)]
+    covered, remaining = split_by_cursor(messages, messages[-1].id)
+    assert covered == messages
+    assert remaining == []
+
+
+def test_split_with_unknown_cursor_treats_all_uncovered() -> None:
+    messages = [_Message(uuid4()) for _ in range(2)]
+    covered, remaining = split_by_cursor(messages, uuid4())
+    assert covered == []
+    assert remaining == messages
+
+
+def test_split_does_not_reorder_messages() -> None:
+    messages = [_Message(uuid4()) for _ in range(3)]
+    _, remaining = split_by_cursor(messages, messages[0].id)
+    assert remaining == messages[1:]
+
+
+# ---- Repository 写方法与并发接管 ----
+
+
+class _FakeResult:
+    def __init__(self, record: AiConversationSummary) -> None:
+        self.record = record
+
+    def scalar_one_or_none(self) -> AiConversationSummary:
+        return self.record
+
+
+class _FakeSession:
+    def __init__(self, record: AiConversationSummary) -> None:
+        self.record = record
+        self.flushed = 0
+
+    async def execute(self, stmt):
+        return _FakeResult(self.record)
+
+    async def flush(self) -> None:
+        self.flushed += 1
+
+
+async def test_acquire_lease_same_owner_refreshes() -> None:
+    record = _record(
+        status=SummaryStatus.RUNNING.value,
+        lease_owner="w1",
+        lease_expires_at=NOW + timedelta(seconds=30),
+        last_error="old",
+    )
+    repo = ConversationSummaryRepository(_FakeSession(record))
+    acquired = await repo.acquire_lease(
+        record.conversation_id,
+        owner="w1",
+        expected_version=3,
+        now=NOW,
+        lease_seconds=330,
+    )
+    assert acquired is True
+    assert record.lease_expires_at == NOW + timedelta(seconds=330)
+    assert record.last_error is None
+
+
+async def test_mark_failed_rejected_after_takeover_and_commit() -> None:
+    cursor = uuid4()
+    record = _record(
+        status=SummaryStatus.IDLE.value,
+        lease_owner=None,
+        lease_expires_at=None,
+        summary_content="已提交的新摘要",
+        covered_through_message_id=cursor,
+        covered_message_count=8,
+        summary_version=4,
+    )
+    repo = ConversationSummaryRepository(_FakeSession(record))
+    marked = await repo.mark_failed(
+        record.conversation_id,
+        owner="worker-a",
+        expected_version=3,
+        error="boom",
+        now=NOW,
+    )
+    assert marked is False
+    assert record.status == SummaryStatus.IDLE.value
+    assert record.summary_content == "已提交的新摘要"
+    assert record.covered_through_message_id == cursor
+    assert record.covered_message_count == 8
+    assert record.summary_version == 4
+    assert record.last_error is None
+
+
+async def test_request_does_not_regress_requested_target(monkeypatch) -> None:
+    conversation_id = uuid4()
+    older, newer = uuid4(), uuid4()
+    positions = {
+        older: (NOW, older),
+        newer: (NOW + timedelta(seconds=1), newer),
+    }
+    record = _record(
+        conversation_id=conversation_id,
+        status=SummaryStatus.PENDING.value,
+    )
+    repo = ConversationSummaryRepository(_FakeSession(record))
+
+    async def fake_lock(conversation_id: UUID):
+        return record
+
+    async def fake_message_position(message_id: UUID):
+        position = positions.get(message_id)
+        return None if position is None else (position[0], position[1], conversation_id)
+
+    async def fake_position_of(message_id: UUID | None):
+        return None if message_id is None else positions.get(message_id)
+
+    monkeypatch.setattr(repo, "_lock_summary", fake_lock)
+    monkeypatch.setattr(repo, "_message_position", fake_message_position)
+    monkeypatch.setattr(repo, "_position_of", fake_position_of)
+
+    outcome = await repo.request(conversation_id, target_message_id=newer)
+    assert outcome is SummaryRequestOutcome.REQUESTED
+    assert record.requested_through_message_id == newer
+
+    outcome = await repo.request(conversation_id, target_message_id=older)
+    assert outcome is SummaryRequestOutcome.STALE_TARGET
+    assert record.requested_through_message_id == newer

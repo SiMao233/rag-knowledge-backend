@@ -7,11 +7,12 @@
 任务队列基于项目已有的 Redis（配置见 app/core/config.py 的 redis_*）。
 当前注册的任务：
 - `process_document`：后台处理知识库文档（解析 → 切分 → embedding → 写 Qdrant → 双写 MySQL）。
+- `summarize_conversation`：会话增量摘要（增量消息 → LLM → 原子提交摘要与游标）。
 """
 
 from zoneinfo import ZoneInfo
 
-from arq import create_pool, cron
+from arq import create_pool, cron, func
 from arq.connections import RedisSettings
 
 from app.core.config import get_settings
@@ -54,6 +55,13 @@ async def process_document(ctx: dict, document_id: str) -> dict:
     return await process_document_task(document_id)
 
 
+async def summarize_conversation(ctx: dict, conversation_id: str) -> dict:
+    """会话增量摘要（ARQ 任务）。延迟导入避免 worker 启动时的循环依赖。"""
+    from app.modules.ai.summarization.service import run_summary_task
+
+    return await run_summary_task(ctx, conversation_id)
+
+
 async def reconcile_ai_chat_audit(ctx: dict) -> int:
     """巡检遗留 running 审计记录（进程崩溃/强杀兜底）。"""
     from app.modules.ai.audit.service import reconcile_stale
@@ -71,7 +79,14 @@ async def cleanup_ai_chat_audit(ctx: dict) -> int:
 class WorkerSettings:
     """ARQ Worker 配置。"""
 
-    functions = [process_document]
+    functions = [
+        process_document,
+        func(
+            summarize_conversation,
+            name="summarize_conversation",
+            max_tries=get_settings().ai_summary_max_tries,
+        ),
+    ]
     redis_settings = _redis_settings()
     # 并发任务数
     max_jobs = 10

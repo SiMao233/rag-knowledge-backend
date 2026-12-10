@@ -610,6 +610,10 @@ class AiChatService:
             audit_reason,
             latency_ms,
         )
+        # 摘要触发是旁路能力：默认关闭，最长等待 1 秒，失败只记日志
+        from app.modules.ai.summarization.trigger import trigger_summary_safely
+
+        await trigger_summary_safely(conv_id, message_id)
         if finish_reason == FINISH_STOP and not reply:
             logger.bind(
                 event="ai_chat.empty_answer",

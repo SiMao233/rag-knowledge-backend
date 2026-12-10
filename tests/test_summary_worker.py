@@ -1,0 +1,686 @@
+"""阶段 5.3：Conversation Summary Worker（转换、模型解析、重试与提交）。"""
+
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import pytest
+from arq import Retry
+
+from app.core.config import Settings
+from app.modules.ai.model import AiMessage
+from app.modules.ai.summarization import service
+from app.modules.ai.summarization.generator import (
+    SummaryConfigError,
+    SummaryConfigReason,
+    SummaryInputError,
+    SummaryLlmError,
+    SummaryOutputInvalidError,
+    SummaryResult,
+    SummaryUsage,
+)
+from app.modules.ai.summarization.model import SummaryStatus
+from app.modules.ai.summarization.prompts import SummaryMessage
+from app.modules.ai.summarization.trigger import TurnSelection
+
+CONV_ID = uuid4()
+AGENT_ID = uuid4()
+MODEL_ID = uuid4()
+
+
+def _settings(**overrides) -> Settings:
+    values = {
+        "ai_summary_enabled": True,
+        "ai_summary_max_tries": 2,
+        "ai_summary_lease_seconds": 330,
+        "ai_default_model": "fallback",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+def _message(role: str, content: str, *, steps=None) -> AiMessage:
+    return AiMessage(
+        id=uuid4(),
+        conversation_id=CONV_ID,
+        role=role,
+        content=content,
+        steps=steps,
+    )
+
+
+def _pairs(count: int) -> list[tuple[AiMessage, AiMessage]]:
+    return [(_message("user", f"u{i}"), _message("assistant", f"a{i}")) for i in range(count)]
+
+
+def _record(
+    *,
+    status: str = SummaryStatus.PENDING.value,
+    target: UUID | None = None,
+    covered: UUID | None = None,
+    content: str = "",
+    count: int = 0,
+    version: int = 3,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        status=status,
+        requested_through_message_id=target,
+        covered_through_message_id=covered,
+        summary_content=content,
+        covered_message_count=count,
+        summary_version=version,
+    )
+
+
+# ---- 1. 转换 ----
+
+
+def test_source_label_formats_index_and_fallbacks() -> None:
+    assert service._source_label(
+        {"index": 1, "document_name": "制度.pdf"}
+    ) == "[1] 制度.pdf"
+    assert service._source_label(
+        {"index": 2, "knowledge_base_name": "知识库"}
+    ) == "[2] 知识库"
+    assert service._source_label({"document_name": ""}) == "来源"
+    assert service._source_label("bad") is None
+
+
+def test_to_step_keeps_retrieval_and_tool_only() -> None:
+    step = service._to_step(
+        {
+            "kind": "retrieval",
+            "name": "knowledge_retrieval",
+            "status": "done",
+            "output": "片段",
+            "sources": [{"index": 1, "document_name": "a.pdf"}],
+            "result": {"kind": "table"},
+        }
+    )
+    assert step is not None
+    assert step.kind == "retrieval"
+    assert step.output == "片段"
+    assert step.sources == ("[1] a.pdf",)
+    assert step.result == {"kind": "table"}
+    assert service._to_step({"kind": "thinking", "name": "x"}) is None
+    assert service._to_step({"kind": "tool", "name": "t", "output": ""}) is not None
+
+
+def test_to_message_and_turn() -> None:
+    user = _message("user", "问题", steps=[{"kind": "tool", "name": "x"}])
+    assistant = _message(
+        "assistant",
+        "回答",
+        steps=[{"kind": "tool", "name": "t", "output": "ok"}],
+    )
+    turn = service._to_turn((user, assistant))
+    assert turn[0] == SummaryMessage(role="user", content="问题")
+    assert turn[1].role == "assistant"
+    assert turn[1].steps[0].name == "t"
+
+
+def test_job_try_and_reason_of() -> None:
+    assert service._job_try({}) == 1
+    assert service._job_try({"job_try": "3"}) == 3
+    assert service._job_try({"job_try": "bad"}) == 1
+    assert (
+        service._reason_of(
+            SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, "x")
+        )
+        == "invalid_budget"
+    )
+    assert service._reason_of(SummaryInputError("target_not_found")) == "target_not_found"
+    assert service._reason_of(RuntimeError("x")) == "RuntimeError"
+
+
+# ---- 2. 模型解析 ----
+
+
+_MODEL: dict = {}
+
+
+class _FakeConversationRepo:
+    def __init__(self, db) -> None:
+        pass
+
+    async def get_by_id(self, conv_id: UUID):
+        return _MODEL["conversation"]
+
+
+class _FakeAgentRepo:
+    def __init__(self, db) -> None:
+        pass
+
+    async def get_by_id(self, agent_id: UUID):
+        return _MODEL["agent"]
+
+
+class _FakeInstanceRepo:
+    def __init__(self, db) -> None:
+        pass
+
+    async def get_by_id(self, instance_id: UUID):
+        return _MODEL["instance"]
+
+
+def _patch_model(monkeypatch) -> None:
+    monkeypatch.setattr(service, "ConversationRepository", _FakeConversationRepo)
+    monkeypatch.setattr(service, "AgentRepository", _FakeAgentRepo)
+    monkeypatch.setattr(service, "ModelInstanceRepository", _FakeInstanceRepo)
+
+
+@pytest.fixture(autouse=True)
+def _reset_model() -> None:
+    _MODEL.clear()
+    _MODEL.update(
+        {
+            "conversation": SimpleNamespace(agent_id=AGENT_ID),
+            "agent": SimpleNamespace(id=AGENT_ID, model_id=MODEL_ID),
+            "instance": SimpleNamespace(
+                code="m",
+                status=1,
+                max_tokens=8192,
+                provider=SimpleNamespace(
+                    base_url="https://opencode.example.com", api_key="k"
+                ),
+            ),
+        }
+    )
+
+
+async def test_resolve_model_uses_instance_and_chat_window(monkeypatch) -> None:
+    _patch_model(monkeypatch)
+    spec = await service._resolve_model(
+        SimpleNamespace(), CONV_ID, _settings()
+    )
+    assert spec.code == "m"
+    assert spec.context_window == 8192
+    assert spec.api_key == "k"
+    assert spec.base_url == "https://opencode.example.com"
+    assert spec.default_headers == {"x-opencode-session": CONV_ID.hex[:8]}
+
+
+async def test_resolve_model_below_min_falls_back_to_default_window(monkeypatch) -> None:
+    _patch_model(monkeypatch)
+    _MODEL["instance"] = SimpleNamespace(
+        code="m",
+        status=1,
+        max_tokens=1024,
+        provider=None,
+    )
+    spec = await service._resolve_model(SimpleNamespace(), CONV_ID, _settings())
+    assert spec.context_window == 32768
+
+
+async def test_resolve_model_default_fallback(monkeypatch) -> None:
+    _patch_model(monkeypatch)
+    _MODEL["agent"] = SimpleNamespace(id=AGENT_ID, model_id=None)
+    spec = await service._resolve_model(
+        SimpleNamespace(), CONV_ID, _settings(ai_default_model="fallback")
+    )
+    assert spec.code == "fallback"
+    assert spec.context_window == 32768
+    assert spec.api_key is None
+    assert spec.default_headers is None
+
+
+@pytest.mark.parametrize(
+    "conversation,agent,instance,default_model",
+    [
+        (None, None, None, "fallback"),
+        (SimpleNamespace(agent_id=AGENT_ID), None, None, "fallback"),
+        (
+            SimpleNamespace(agent_id=AGENT_ID),
+            SimpleNamespace(id=AGENT_ID, model_id=MODEL_ID),
+            None,
+            "fallback",
+        ),
+        (
+            SimpleNamespace(agent_id=AGENT_ID),
+            SimpleNamespace(id=AGENT_ID, model_id=MODEL_ID),
+            SimpleNamespace(code="m", status=0, max_tokens=8192, provider=None),
+            "fallback",
+        ),
+        (
+            SimpleNamespace(agent_id=AGENT_ID),
+            SimpleNamespace(id=AGENT_ID, model_id=None),
+            None,
+            "",
+        ),
+    ],
+)
+async def test_resolve_model_config_errors(
+    monkeypatch, conversation, agent, instance, default_model
+) -> None:
+    _patch_model(monkeypatch)
+    _MODEL.update(
+        {"conversation": conversation, "agent": agent, "instance": instance}
+    )
+    with pytest.raises(SummaryConfigError) as exc:
+        await service._resolve_model(
+            SimpleNamespace(),
+            CONV_ID,
+            _settings(ai_default_model=default_model),
+        )
+    assert exc.value.reason is SummaryConfigReason.LLM_NOT_CONFIGURED
+
+
+# ---- 3. Worker 全流程（fake session / repo / LLM）----
+
+
+_WORKER: dict = {}
+
+
+class _FakeSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    async def commit(self) -> None:
+        _WORKER["calls"].append("commit")
+
+    async def rollback(self) -> None:
+        _WORKER["calls"].append("rollback")
+
+
+class _FakeSummaryRepo:
+    def __init__(self, db) -> None:
+        pass
+
+    async def get_by_conversation(self, conv_id: UUID):
+        _WORKER["calls"].append("get")
+        _WORKER["get_ids"].append(conv_id)
+        return _WORKER["record"]
+
+    async def acquire_lease(self, conv_id: UUID, **kwargs) -> bool:
+        _WORKER["calls"].append("acquire")
+        _WORKER["acquire_kwargs"] = kwargs
+        return _WORKER["acquire"]
+
+    async def commit_summary(self, conv_id: UUID, **kwargs) -> bool:
+        _WORKER["calls"].append("commit_summary")
+        _WORKER["commit_kwargs"] = kwargs
+        if _WORKER["commit"]:
+            _WORKER["record"] = _WORKER["after_commit"]
+        return _WORKER["commit"]
+
+    async def mark_failed(self, conv_id: UUID, **kwargs) -> bool:
+        _WORKER["calls"].append("mark_failed")
+        _WORKER["mark_failed_kwargs"] = kwargs
+        return _WORKER["mark_failed"]
+
+
+class _FakeMessageRepo:
+    def __init__(self, db) -> None:
+        pass
+
+    async def list_after(self, conv_id: UUID, cursor_message_id):
+        _WORKER["calls"].append("list_after")
+        return _WORKER["messages"]
+
+
+async def _fake_resolve(db, conv_id, settings):
+    if _WORKER["model_error"] is not None:
+        raise _WORKER["model_error"]
+    return service._ModelSpec(
+        code="m",
+        context_window=8192,
+        api_key=None,
+        base_url=None,
+        default_headers=None,
+    )
+
+
+async def _fake_generate(llm, existing_summary, turns, budget, **kwargs):
+    _WORKER["generate_kwargs"] = {
+        "existing_summary": existing_summary,
+        "turns": turns,
+        "pending_users": kwargs.get("pending_users"),
+    }
+    if _WORKER["generate_error"] is not None:
+        raise _WORKER["generate_error"]
+    return SummaryResult(
+        summary="S",
+        summary_token_count=5,
+        batch_count=1,
+        usage=SummaryUsage(total_tokens=10, estimated=False),
+    )
+
+
+async def _fake_enqueue(name, *args):
+    if _WORKER["enqueue_error"] is not None:
+        raise _WORKER["enqueue_error"]
+    _WORKER["enqueued"].append((name, args))
+
+
+def _patch_worker(monkeypatch) -> None:
+    monkeypatch.setattr(service, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(service, "ConversationSummaryRepository", _FakeSummaryRepo)
+    monkeypatch.setattr(service, "MessageRepository", _FakeMessageRepo)
+    monkeypatch.setattr(service, "_resolve_model", _fake_resolve)
+    monkeypatch.setattr(
+        service,
+        "resolve_summary_budget",
+        lambda window, settings: SimpleNamespace(max_output_tokens=128),
+    )
+    monkeypatch.setattr(service, "build_summary_llm", lambda *args, **kwargs: object())
+    monkeypatch.setattr(service, "generate_summary", _fake_generate)
+    monkeypatch.setattr(service, "get_settings", lambda: _WORKER["settings"])
+    from app.tasks import worker
+
+    monkeypatch.setattr(worker, "enqueue_job", _fake_enqueue)
+
+
+@pytest.fixture(autouse=True)
+def _reset_worker() -> None:
+    _WORKER.clear()
+    _WORKER.update(
+        {
+            "settings": _settings(),
+            "record": None,
+            "after_commit": None,
+            "messages": [],
+            "acquire": True,
+            "commit": True,
+            "mark_failed": True,
+            "generate_error": None,
+            "model_error": None,
+            "enqueue_error": None,
+            "calls": [],
+            "get_ids": [],
+            "enqueued": [],
+            "generate_kwargs": None,
+            "commit_kwargs": None,
+            "mark_failed_kwargs": None,
+            "acquire_kwargs": None,
+        }
+    )
+
+
+def _setup_success(*, pending: bool = False) -> SimpleNamespace:
+    pairs = _pairs(2)
+    messages = [message for pair in pairs for message in pair]
+    target = messages[-1].id
+    _WORKER["record"] = _record(target=target)
+    if pending:
+        _WORKER["after_commit"] = _record(
+            status=SummaryStatus.PENDING.value,
+            target=uuid4(),
+            covered=target,
+            content="S",
+            count=4,
+            version=4,
+        )
+    else:
+        _WORKER["after_commit"] = _record(
+            status=SummaryStatus.IDLE.value,
+            covered=target,
+            content="S",
+            count=4,
+            version=4,
+        )
+    _WORKER["messages"] = messages
+    return _WORKER["record"]
+
+
+async def test_run_summary_task_disabled(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["settings"] = _settings(ai_summary_enabled=False)
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": True, "skipped": "disabled"}
+    assert _WORKER["calls"] == []
+
+
+async def test_run_summary_task_invalid_uuid(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    result = await service.run_summary_task({}, "not-a-uuid")
+    assert result == {"ok": False, "reason": "invalid_conversation_id"}
+    assert _WORKER["calls"] == []
+
+
+async def test_run_summary_task_summary_missing(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": True, "skipped": "summary_missing"}
+
+
+async def test_run_summary_task_not_pending(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["record"] = _record(
+        status=SummaryStatus.IDLE.value, target=uuid4()
+    )
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": True, "skipped": "not_pending"}
+
+
+async def test_run_summary_task_target_missing(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _WORKER["record"] = _record(target=None)
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": True, "skipped": "target_missing"}
+
+
+async def test_run_summary_task_lease_not_acquired(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["acquire"] = False
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": True, "skipped": "lease_not_acquired"}
+    assert _WORKER["generate_kwargs"] is None
+    assert "commit_summary" not in _WORKER["calls"]
+
+
+async def test_run_summary_task_success_commits(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    record = _setup_success()
+    result = await service.run_summary_task(
+        {"job_id": "job-1", "job_try": 1}, CONV_ID.hex
+    )
+    assert result["ok"] is True
+    assert result["covered_message_count"] == 4
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == (
+        record.requested_through_message_id
+    )
+    assert _WORKER["commit_kwargs"]["covered_message_count"] == 4
+    assert _WORKER["commit_kwargs"]["expected_version"] == 3
+    assert _WORKER["acquire_kwargs"]["owner"] == "summary:job-1"
+    assert all(isinstance(value, UUID) for value in _WORKER["get_ids"])
+    assert "mark_failed" not in _WORKER["calls"]
+    assert _WORKER["enqueued"] == []
+
+
+async def test_run_summary_task_only_processes_prefix_through_target(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    pairs = _pairs(2)
+    messages = [message for pair in pairs for message in pair]
+    target = messages[1].id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.IDLE.value,
+        covered=target,
+        content="S",
+        count=2,
+        version=4,
+    )
+    _WORKER["messages"] = messages
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result["covered_message_count"] == 2
+    assert len(_WORKER["generate_kwargs"]["turns"]) == 1
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == target
+
+
+async def test_run_summary_task_counts_orphan_assistant_without_passing_it(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    orphan = _message("assistant", "迟到回复")
+    user = _message("user", "next")
+    assistant = _message("assistant", "answer")
+    target = assistant.id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.IDLE.value,
+        covered=target,
+        content="S",
+        count=3,
+        version=4,
+    )
+    _WORKER["messages"] = [orphan, user, assistant]
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result["covered_message_count"] == 3
+    assert len(_WORKER["generate_kwargs"]["turns"]) == 1
+    assert _WORKER["generate_kwargs"]["pending_users"] == ()
+
+
+async def test_run_summary_task_success_reenqueues_pending(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success(pending=True)
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result["ok"] is True
+    assert _WORKER["enqueued"] == [("summarize_conversation", (CONV_ID.hex,))]
+
+
+async def test_run_summary_task_commit_rejected(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["commit"] = False
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "skipped": "lease_lost"}
+    assert "mark_failed" not in _WORKER["calls"]
+    assert _WORKER["enqueued"] == []
+
+
+async def test_run_summary_task_budget_error_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryConfigError(
+        SummaryConfigReason.INVALID_BUDGET, "x"
+    )
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "invalid_budget"}
+    assert _WORKER["mark_failed_kwargs"]["expected_version"] == 3
+    assert "commit_summary" not in _WORKER["calls"]
+
+
+async def test_run_summary_task_output_invalid_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryOutputInvalidError("structure")
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "structure"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_target_not_found_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["record"] = _record(target=uuid4())
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "target_not_found"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_cursor_missing_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["messages"] = None
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "cursor_not_found"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_coverage_mismatch_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    messages = _WORKER["messages"]
+    monkeypatch.setattr(
+        service,
+        "pair_complete_turns",
+        lambda prefix: TurnSelection(
+            pairs=((messages[0], messages[1]),),
+            pending_users=(),
+            orphan_assistants=(),
+        ),
+    )
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "coverage_mismatch"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_llm_error_retries_then_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+    with pytest.raises(Retry):
+        await service.run_summary_task({"job_try": 1}, CONV_ID.hex)
+    assert "mark_failed" not in _WORKER["calls"]
+    _WORKER["calls"].clear()
+    result = await service.run_summary_task({"job_try": 2}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "llm_error"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_unexpected_error_retries_then_marks_failed(
+    monkeypatch,
+) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = RuntimeError("boom")
+    with pytest.raises(Retry):
+        await service.run_summary_task({"job_try": 1}, CONV_ID.hex)
+    _WORKER["calls"].clear()
+    result = await service.run_summary_task({"job_try": 2}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "RuntimeError"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_mark_failed_rejected(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = RuntimeError("boom")
+    _WORKER["mark_failed"] = False
+    result = await service.run_summary_task({"job_try": 2}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "RuntimeError"}
+    assert _WORKER["mark_failed_kwargs"]["expected_version"] == 3
+
+
+async def test_run_summary_task_model_error_marks_failed(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["model_error"] = SummaryConfigError(
+        SummaryConfigReason.LLM_NOT_CONFIGURED, "x"
+    )
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result == {"ok": False, "reason": "llm_not_configured"}
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_run_summary_task_passes_pending_users(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    failed = _message("user", "failed")
+    user = _message("user", "next")
+    assistant = _message("assistant", "answer")
+    target = assistant.id
+    _WORKER["record"] = _record(target=target)
+    _WORKER["after_commit"] = _record(
+        status=SummaryStatus.IDLE.value,
+        covered=target,
+        content="S",
+        count=3,
+        version=4,
+    )
+    _WORKER["messages"] = [failed, user, assistant]
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result["covered_message_count"] == 3
+    pending = _WORKER["generate_kwargs"]["pending_users"]
+    assert len(pending) == 1
+    assert pending[0].content == "failed"
+
+
+async def test_run_summary_task_swallows_followup_enqueue_error(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success(pending=True)
+    _WORKER["enqueue_error"] = RuntimeError("redis down")
+    result = await service.run_summary_task({}, CONV_ID.hex)
+    assert result["ok"] is True

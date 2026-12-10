@@ -8,6 +8,7 @@
 | 任务 | 入队方 | 说明 |
 | --- | --- | --- |
 | `process_document` | `knowledge/service.py`（上传 / 重试接口） | 解析 → 结构感知切分 → embedding → Qdrant / MySQL 双写 |
+| `summarize_conversation` | `ai/summarization/trigger.py`（聊天落库后） | 会话增量摘要：取租约 → 生成 → 原子提交摘要与游标 |
 
 ## 启动
 

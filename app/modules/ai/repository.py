@@ -3,7 +3,7 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.pagination import PageParams, PageResult, paginate
@@ -61,11 +61,49 @@ class MessageRepository(BaseRepository):
         super().__init__(db, AiMessage)
 
     # 查询某会话的全部消息（按创建时间升序，用于多轮上下文组装）
+    # create_time 微秒精度 + id 兜底，保证摘要游标切分的确定性
     async def list_by_conversation(self, conversation_id: UUID) -> list[AiMessage]:
         stmt = (
             select(AiMessage)
             .where(AiMessage.conversation_id == conversation_id)
-            .order_by(AiMessage.create_time.asc())
+            .order_by(AiMessage.create_time.asc(), AiMessage.id.asc())
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_after(
+        self, conversation_id: UUID, cursor_message_id: UUID | None
+    ) -> list[AiMessage] | None:
+        """查询游标之后的消息；游标不存在或不属于该会话时返回 None。
+
+        与 `split_by_cursor` 的「游标未知 → 全部未覆盖」兜底不同：摘要游标缺失
+        视为数据异常，返回 None 让调用方跳过，避免重复摘要。
+
+        shortcut: 首次大 backlog 会全量加载，5.4 再做分页/批次上限。
+        """
+        if cursor_message_id is None:
+            return await self.list_by_conversation(conversation_id)
+        cursor = (
+            await self.db.execute(
+                select(AiMessage.create_time, AiMessage.id, AiMessage.conversation_id)
+                .where(AiMessage.id == cursor_message_id)
+            )
+        ).first()
+        if cursor is None or cursor.conversation_id != conversation_id:
+            return None
+        stmt = (
+            select(AiMessage)
+            .where(
+                AiMessage.conversation_id == conversation_id,
+                or_(
+                    AiMessage.create_time > cursor.create_time,
+                    and_(
+                        AiMessage.create_time == cursor.create_time,
+                        AiMessage.id > cursor.id,
+                    ),
+                ),
+            )
+            .order_by(AiMessage.create_time.asc(), AiMessage.id.asc())
         )
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
