@@ -1,5 +1,7 @@
 """阶段 5.3：Conversation Summary Worker（转换、模型解析、重试与提交）。"""
 
+import asyncio
+from decimal import Decimal
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -19,13 +21,20 @@ from app.modules.ai.summarization.generator import (
     SummaryResult,
     SummaryUsage,
 )
-from app.modules.ai.summarization.model import SummaryStatus
+from app.modules.ai.summarization.model import (
+    SummaryAuditErrorCode,
+    SummaryAuditStatus,
+    SummaryStatus,
+)
 from app.modules.ai.summarization.prompts import SummaryMessage
 from app.modules.ai.summarization.trigger import TurnSelection
 
 CONV_ID = uuid4()
 AGENT_ID = uuid4()
 MODEL_ID = uuid4()
+USER_ID = uuid4()
+ORG_ID = uuid4()
+PROVIDER_ID = uuid4()
 
 
 def _settings(**overrides) -> Settings:
@@ -76,12 +85,8 @@ def _record(
 
 
 def test_source_label_formats_index_and_fallbacks() -> None:
-    assert service._source_label(
-        {"index": 1, "document_name": "制度.pdf"}
-    ) == "[1] 制度.pdf"
-    assert service._source_label(
-        {"index": 2, "knowledge_base_name": "知识库"}
-    ) == "[2] 知识库"
+    assert service._source_label({"index": 1, "document_name": "制度.pdf"}) == "[1] 制度.pdf"
+    assert service._source_label({"index": 2, "knowledge_base_name": "知识库"}) == "[2] 知识库"
     assert service._source_label({"document_name": ""}) == "来源"
     assert service._source_label("bad") is None
 
@@ -119,16 +124,8 @@ def test_to_message_and_turn() -> None:
     assert turn[1].steps[0].name == "t"
 
 
-def test_job_try_and_reason_of() -> None:
-    assert service._job_try({}) == 1
-    assert service._job_try({"job_try": "3"}) == 3
-    assert service._job_try({"job_try": "bad"}) == 1
-    assert (
-        service._reason_of(
-            SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, "x")
-        )
-        == "invalid_budget"
-    )
+def test_reason_of() -> None:
+    assert service._reason_of(SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, "x")) == "invalid_budget"
     assert service._reason_of(SummaryInputError("target_not_found")) == "target_not_found"
     assert service._reason_of(RuntimeError("x")) == "RuntimeError"
 
@@ -174,14 +171,25 @@ def _reset_model() -> None:
     _MODEL.clear()
     _MODEL.update(
         {
-            "conversation": SimpleNamespace(agent_id=AGENT_ID),
-            "agent": SimpleNamespace(id=AGENT_ID, model_id=MODEL_ID),
+            "conversation": SimpleNamespace(agent_id=AGENT_ID, user_id=USER_ID),
+            "agent": SimpleNamespace(
+                id=AGENT_ID,
+                model_id=MODEL_ID,
+                name="agent",
+                organization_id=ORG_ID,
+            ),
             "instance": SimpleNamespace(
+                id=MODEL_ID,
                 code="m",
                 status=1,
                 max_tokens=8192,
+                input_price=Decimal("0.001"),
+                output_price=Decimal("0.002"),
                 provider=SimpleNamespace(
-                    base_url="https://opencode.example.com", api_key="k"
+                    id=PROVIDER_ID,
+                    code="provider",
+                    base_url="https://opencode.example.com",
+                    api_key="k",
                 ),
             ),
         }
@@ -190,22 +198,33 @@ def _reset_model() -> None:
 
 async def test_resolve_model_uses_instance_and_chat_window(monkeypatch) -> None:
     _patch_model(monkeypatch)
-    spec = await service._resolve_model(
-        SimpleNamespace(), CONV_ID, _settings()
-    )
+    spec = await service._resolve_model(SimpleNamespace(), CONV_ID, _settings())
     assert spec.code == "m"
     assert spec.context_window == 8192
     assert spec.api_key == "k"
     assert spec.base_url == "https://opencode.example.com"
     assert spec.default_headers == {"x-opencode-session": CONV_ID.hex[:8]}
+    # 用量维度必须完整传递：价格/供应商映射错会静默污染成本统计
+    assert spec.user_id == USER_ID
+    assert spec.agent_id == AGENT_ID
+    assert spec.agent_name == "agent"
+    assert spec.organization_id == ORG_ID
+    assert spec.model_instance_id == MODEL_ID
+    assert spec.provider_id == PROVIDER_ID
+    assert spec.provider_code == "provider"
+    assert spec.input_price == Decimal("0.001")
+    assert spec.output_price == Decimal("0.002")
 
 
 async def test_resolve_model_below_min_falls_back_to_default_window(monkeypatch) -> None:
     _patch_model(monkeypatch)
     _MODEL["instance"] = SimpleNamespace(
+        id=MODEL_ID,
         code="m",
         status=1,
         max_tokens=1024,
+        input_price=None,
+        output_price=None,
         provider=None,
     )
     spec = await service._resolve_model(SimpleNamespace(), CONV_ID, _settings())
@@ -214,10 +233,8 @@ async def test_resolve_model_below_min_falls_back_to_default_window(monkeypatch)
 
 async def test_resolve_model_default_fallback(monkeypatch) -> None:
     _patch_model(monkeypatch)
-    _MODEL["agent"] = SimpleNamespace(id=AGENT_ID, model_id=None)
-    spec = await service._resolve_model(
-        SimpleNamespace(), CONV_ID, _settings(ai_default_model="fallback")
-    )
+    _MODEL["agent"] = SimpleNamespace(id=AGENT_ID, model_id=None, name="agent", organization_id=None)
+    spec = await service._resolve_model(SimpleNamespace(), CONV_ID, _settings(ai_default_model="fallback"))
     assert spec.code == "fallback"
     assert spec.context_window == 32768
     assert spec.api_key is None
@@ -249,13 +266,9 @@ async def test_resolve_model_default_fallback(monkeypatch) -> None:
         ),
     ],
 )
-async def test_resolve_model_config_errors(
-    monkeypatch, conversation, agent, instance, default_model
-) -> None:
+async def test_resolve_model_config_errors(monkeypatch, conversation, agent, instance, default_model) -> None:
     _patch_model(monkeypatch)
-    _MODEL.update(
-        {"conversation": conversation, "agent": agent, "instance": instance}
-    )
+    _MODEL.update({"conversation": conversation, "agent": agent, "instance": instance})
     with pytest.raises(SummaryConfigError) as exc:
         await service._resolve_model(
             SimpleNamespace(),
@@ -344,6 +357,15 @@ async def _fake_resolve(db, conv_id, settings):
         api_key=None,
         base_url=None,
         default_headers=None,
+        user_id=USER_ID,
+        agent_id=AGENT_ID,
+        agent_name="agent",
+        organization_id=ORG_ID,
+        model_instance_id=MODEL_ID,
+        provider_id=PROVIDER_ID,
+        provider_code="provider",
+        input_price=Decimal("0.001"),
+        output_price=Decimal("0.002"),
     )
 
 
@@ -357,29 +379,53 @@ async def _fake_generate(llm, existing_summary, turns, budget, **kwargs):
     if before_batch is not None:
         for index in range(_WORKER["batch_calls"]):
             await before_batch(index)
+    meter = kwargs.get("meter")
+    if _WORKER["cancel"]:
+        if meter is not None:
+            meter.record_usage(_WORKER["partial_usage"])
+            meter.completed_batches = _WORKER["partial_completed"]
+        raise asyncio.CancelledError()
     if _WORKER["generate_error"] is not None:
+        if meter is not None:
+            meter.record_usage(_WORKER["partial_usage"])
+            meter.completed_batches = _WORKER["partial_completed"]
         raise _WORKER["generate_error"]
-    return SummaryResult(
+    result = SummaryResult(
         summary="S",
         summary_token_count=5,
         batch_count=1,
         usage=SummaryUsage(total_tokens=10, estimated=False),
     )
+    if meter is not None:
+        meter.record_usage(result.usage)
+        meter.completed_batches = result.batch_count
+    return result
 
 
 def _fake_plan_batches(turns, budget, counter=None) -> list[SummaryBatch]:
     size = _WORKER["batch_size"]
     items = list(turns)
-    return [
-        SummaryBatch(tuple(items[index : index + size]), 0)
-        for index in range(0, len(items), size)
-    ]
+    return [SummaryBatch(tuple(items[index : index + size]), 0) for index in range(0, len(items), size)]
 
 
 async def _fake_enqueue(name, *args):
     if _WORKER["enqueue_error"] is not None:
         raise _WORKER["enqueue_error"]
     _WORKER["enqueued"].append((name, args))
+
+
+async def _fake_audit(payload):
+    if _WORKER["audit_error"] is not None:
+        raise _WORKER["audit_error"]
+    _WORKER["audits"].append(payload)
+    return uuid4()
+
+
+async def _fake_usage(**kwargs):
+    _WORKER["usages"].append(kwargs)
+    if _WORKER["usage_error"] is not None:
+        raise _WORKER["usage_error"]
+    return _WORKER["usage_return"]
 
 
 def _patch_worker(monkeypatch) -> None:
@@ -395,6 +441,8 @@ def _patch_worker(monkeypatch) -> None:
     monkeypatch.setattr(service, "plan_summary_batches", _fake_plan_batches)
     monkeypatch.setattr(service, "build_summary_llm", lambda *args, **kwargs: object())
     monkeypatch.setattr(service, "generate_summary", _fake_generate)
+    monkeypatch.setattr(service, "record_summary_audit", _fake_audit)
+    monkeypatch.setattr(service, "record_summary_usage", _fake_usage)
     monkeypatch.setattr(service, "get_settings", lambda: _WORKER["settings"])
     from app.tasks import worker
 
@@ -418,11 +466,19 @@ def _reset_worker() -> None:
             "batch_calls": 1,
             "recover_ids": [],
             "generate_error": None,
+            "cancel": False,
             "model_error": None,
             "enqueue_error": None,
             "calls": [],
             "get_ids": [],
             "enqueued": [],
+            "audits": [],
+            "usages": [],
+            "audit_error": None,
+            "usage_error": None,
+            "usage_return": uuid4(),
+            "partial_usage": SummaryUsage(),
+            "partial_completed": 0,
             "list_limits": [],
             "renew_kwargs": [],
             "recover_kwargs": None,
@@ -483,9 +539,7 @@ async def test_run_summary_task_summary_missing(monkeypatch) -> None:
 
 async def test_run_summary_task_not_pending(monkeypatch) -> None:
     _patch_worker(monkeypatch)
-    _WORKER["record"] = _record(
-        status=SummaryStatus.IDLE.value, target=uuid4()
-    )
+    _WORKER["record"] = _record(status=SummaryStatus.IDLE.value, target=uuid4())
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result == {"ok": True, "skipped": "not_pending"}
 
@@ -510,14 +564,10 @@ async def test_run_summary_task_lease_not_acquired(monkeypatch) -> None:
 async def test_run_summary_task_success_commits(monkeypatch) -> None:
     _patch_worker(monkeypatch)
     record = _setup_success()
-    result = await service.run_summary_task(
-        {"job_id": "job-1", "job_try": 1}, CONV_ID.hex
-    )
+    result = await service.run_summary_task({"job_id": "job-1", "job_try": 1}, CONV_ID.hex)
     assert result["ok"] is True
     assert result["covered_message_count"] == 4
-    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == (
-        record.requested_through_message_id
-    )
+    assert _WORKER["commit_kwargs"]["covered_through_message_id"] == (record.requested_through_message_id)
     assert _WORKER["commit_kwargs"]["covered_message_count"] == 4
     assert _WORKER["commit_kwargs"]["expected_version"] == 3
     assert _WORKER["acquire_kwargs"]["owner"] == "summary:job-1"
@@ -593,9 +643,7 @@ async def test_run_summary_task_commit_rejected(monkeypatch) -> None:
 async def test_run_summary_task_budget_error_marks_failed(monkeypatch) -> None:
     _patch_worker(monkeypatch)
     _setup_success()
-    _WORKER["generate_error"] = SummaryConfigError(
-        SummaryConfigReason.INVALID_BUDGET, "x"
-    )
+    _WORKER["generate_error"] = SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, "x")
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result == {"ok": False, "reason": "invalid_budget"}
     assert _WORKER["mark_failed_kwargs"]["expected_version"] == 3
@@ -687,9 +735,7 @@ async def test_run_summary_task_mark_failed_rejected(monkeypatch) -> None:
 async def test_run_summary_task_model_error_marks_failed(monkeypatch) -> None:
     _patch_worker(monkeypatch)
     _setup_success()
-    _WORKER["model_error"] = SummaryConfigError(
-        SummaryConfigReason.LLM_NOT_CONFIGURED, "x"
-    )
+    _WORKER["model_error"] = SummaryConfigError(SummaryConfigReason.LLM_NOT_CONFIGURED, "x")
     result = await service.run_summary_task({}, CONV_ID.hex)
     assert result == {"ok": False, "reason": "llm_not_configured"}
     assert "mark_failed" in _WORKER["calls"]
@@ -770,9 +816,7 @@ async def test_run_summary_task_target_beyond_window_processes_window(
     monkeypatch,
 ) -> None:
     _patch_worker(monkeypatch)
-    _WORKER["settings"] = _settings(
-        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
-    )
+    _WORKER["settings"] = _settings(ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1)
     pairs = _pairs(3)
     messages = [message for pair in pairs for message in pair]
     target = messages[-1].id
@@ -803,9 +847,7 @@ async def test_run_summary_task_no_complete_turns_does_not_load_unbounded(
     monkeypatch,
 ) -> None:
     _patch_worker(monkeypatch)
-    _WORKER["settings"] = _settings(
-        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
-    )
+    _WORKER["settings"] = _settings(ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1)
     messages = [_message("assistant", f"a{index}") for index in range(4)]
     _WORKER["record"] = _record(target=messages[-1].id)
     _WORKER["messages"] = messages
@@ -822,9 +864,7 @@ async def test_run_summary_task_passes_only_pending_users_before_boundary(
     monkeypatch,
 ) -> None:
     _patch_worker(monkeypatch)
-    _WORKER["settings"] = _settings(
-        ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1
-    )
+    _WORKER["settings"] = _settings(ai_summary_max_batches_per_run=1, ai_summary_batch_max_turns=1)
     superseded = _message("user", "superseded")
     user = _message("user", "paired")
     assistant = _message("assistant", "answer")
@@ -876,9 +916,7 @@ async def test_run_summary_task_renews_lease_between_batches(monkeypatch) -> Non
 
     assert result["ok"] is True
     assert len(_WORKER["renew_kwargs"]) == 2
-    assert all(
-        kwargs["owner"] == "summary:job-renew" for kwargs in _WORKER["renew_kwargs"]
-    )
+    assert all(kwargs["owner"] == "summary:job-renew" for kwargs in _WORKER["renew_kwargs"])
     assert _WORKER["calls"].count("renew_lease") == 2
 
 
@@ -916,9 +954,7 @@ async def test_recover_stale_summaries_enqueues_candidates(monkeypatch) -> None:
     assert "recover_stale" in _WORKER["calls"]
     assert _WORKER["recover_kwargs"]["limit"] == 100
     assert _WORKER["recover_kwargs"]["now"] > _WORKER["recover_kwargs"]["pending_before"]
-    assert _WORKER["enqueued"] == [
-        ("summarize_conversation", (conv_id.hex,)) for conv_id in ids
-    ]
+    assert _WORKER["enqueued"] == [("summarize_conversation", (conv_id.hex,)) for conv_id in ids]
 
 
 async def test_recover_stale_summaries_stops_on_enqueue_error(monkeypatch) -> None:
@@ -928,3 +964,280 @@ async def test_recover_stale_summaries_stops_on_enqueue_error(monkeypatch) -> No
 
     assert await service.recover_stale_summaries() == 0
     assert _WORKER["enqueued"] == []
+
+
+# ---- 5. 阶段 5.6：审计、run_id、重试与部分用量 ----
+
+
+def test_retry_plan_uses_job_try_and_safe_fallback() -> None:
+    assert service._retry_plan({"job_try": 1}, 2, retryable=True) == (1, True)
+    assert service._retry_plan({"job_try": 2}, 2, retryable=True) == (2, False)
+    assert service._retry_plan({"job_try": 1}, 3, retryable=True) == (1, True)
+    assert service._retry_plan({"job_try": 2}, 3, retryable=True) == (2, True)
+    assert service._retry_plan({"job_try": 3}, 3, retryable=True) == (3, False)
+    assert service._retry_plan({"job_try": 1}, 2, retryable=False) == (1, False)
+    assert service._retry_plan({}, 2, retryable=True) == (1, False)
+    assert service._retry_plan({"job_try": "bad"}, 2, retryable=True) == (1, False)
+    assert service._retry_plan({"job_try": 0}, 2, retryable=True) == (1, False)
+
+
+async def test_success_writes_audit_and_usage(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    record = _setup_success()
+
+    result = await service.run_summary_task({"job_id": "job-1", "job_try": 1}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert len(_WORKER["audits"]) == 1
+    payload = _WORKER["audits"][0]
+    assert payload.status == SummaryAuditStatus.SUCCESS
+    assert payload.will_retry is False
+    assert payload.version_before == 3
+    assert payload.version_after == 4
+    assert payload.covered_through_message_id == record.requested_through_message_id
+    assert payload.covered_message_count == 4
+    assert payload.total_covered_message_count == 4
+    assert payload.summary_token_count == 5
+    assert payload.planned_batch_count == 1
+    assert payload.completed_batch_count == 1
+    assert payload.total_tokens == 10
+    assert payload.degraded is False
+    assert payload.request_id == "job-1"
+    assert payload.attempt == 1
+    assert payload.run_id is not None
+    assert payload.latency_ms is not None
+    assert payload.generation_latency_ms is not None
+
+    assert len(_WORKER["usages"]) == 1
+    usage = _WORKER["usages"][0]
+    assert usage["call_type"] == "summary"
+    assert usage["status"] == 1
+    assert usage["message_id"] is None
+    assert usage["conversation_id"] == CONV_ID
+    assert usage["model_code"] == "m"
+    assert usage["total_tokens"] == 10
+    assert usage["user_id"] == USER_ID
+    assert usage["agent_id"] == AGENT_ID
+    assert usage["agent_name"] == "agent"
+    assert usage["organization_id"] == ORG_ID
+    assert usage["model_instance_id"] == MODEL_ID
+    assert usage["provider_id"] == PROVIDER_ID
+    assert usage["provider_code"] == "provider"
+    assert usage["input_price"] == Decimal("0.001")
+    assert usage["output_price"] == Decimal("0.002")
+    assert usage["request_id"] == f"summary:{payload.run_id.hex}"
+
+
+async def test_each_execution_gets_new_run_id_and_keeps_request_id(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    await service.run_summary_task({"job_id": "job-1", "job_try": 1}, CONV_ID.hex)
+    _setup_success()
+    await service.run_summary_task({"job_id": "job-1", "job_try": 2}, CONV_ID.hex)
+
+    first, second = _WORKER["audits"]
+    assert first.run_id != second.run_id
+    assert first.request_id == second.request_id == "job-1"
+    assert (first.attempt, second.attempt) == (1, 2)
+
+
+async def test_commit_rejected_writes_audit_and_usage(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["commit"] = False
+
+    result = await service.run_summary_task({"job_id": "job-1", "job_try": 1}, CONV_ID.hex)
+
+    assert result == {"ok": False, "skipped": "lease_lost"}
+    assert _WORKER["usages"][0]["status"] == 1  # LLM 全部成功，token 已消耗
+    payload = _WORKER["audits"][0]
+    assert payload.status == SummaryAuditStatus.FAILED
+    assert payload.error_code == SummaryAuditErrorCode.COMMIT_REJECTED
+    assert payload.will_retry is False
+    assert payload.version_after is None
+    assert payload.covered_through_message_id is None
+    assert payload.usage_record_id == _WORKER["usage_return"]
+
+
+async def test_llm_error_retry_records_partial_usage(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+    _WORKER["partial_usage"] = SummaryUsage(input_tokens=1, output_tokens=2, total_tokens=3)
+    _WORKER["partial_completed"] = 1
+
+    with pytest.raises(Retry):
+        await service.run_summary_task({"job_id": "job-1", "job_try": 1}, CONV_ID.hex)
+
+    assert "mark_failed" not in _WORKER["calls"]
+    assert _WORKER["usages"][0]["status"] == 0
+    assert _WORKER["usages"][0]["total_tokens"] == 3
+    payload = _WORKER["audits"][0]
+    assert payload.status == SummaryAuditStatus.FAILED
+    assert payload.error_code == SummaryAuditErrorCode.LLM_ERROR
+    assert payload.will_retry is True
+    assert payload.completed_batch_count == 1
+    assert payload.total_tokens == 3
+    assert payload.usage_record_id == _WORKER["usage_return"]
+
+
+async def test_llm_error_final_marks_failed_and_stops_retry(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+    _WORKER["partial_usage"] = SummaryUsage(total_tokens=3)
+
+    result = await service.run_summary_task({"job_id": "job-1", "job_try": 2}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "llm_error"}
+    assert "mark_failed" in _WORKER["calls"]
+    assert _WORKER["audits"][0].will_retry is False
+
+
+async def test_output_invalid_records_partial_usage(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryOutputInvalidError("structure")
+    _WORKER["partial_usage"] = SummaryUsage(input_tokens=1, output_tokens=2, total_tokens=3)
+    _WORKER["partial_completed"] = 0
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "structure"}
+    assert _WORKER["usages"][0]["status"] == 0
+    assert _WORKER["usages"][0]["total_tokens"] == 3
+    payload = _WORKER["audits"][0]
+    assert payload.error_code == SummaryAuditErrorCode.OUTPUT_INVALID
+    assert payload.will_retry is False
+    assert payload.completed_batch_count == 0
+
+
+async def test_config_error_writes_no_usage(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, "x")
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "invalid_budget"}
+    assert _WORKER["usages"] == []
+    payload = _WORKER["audits"][0]
+    assert payload.error_code == SummaryAuditErrorCode.CONFIG_ERROR
+    assert payload.will_retry is False
+
+
+async def test_missing_job_try_is_not_retried(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "llm_error"}
+    assert _WORKER["audits"][0].will_retry is False
+    assert "mark_failed" in _WORKER["calls"]
+
+
+async def test_audit_failure_does_not_block_retry(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+    _WORKER["audit_error"] = RuntimeError("audit down")
+
+    with pytest.raises(Retry):
+        await service.run_summary_task({"job_try": 1}, CONV_ID.hex)
+
+
+async def test_usage_failure_does_not_mask_original_error(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SummaryLlmError(0, "x")
+    _WORKER["partial_usage"] = SummaryUsage(total_tokens=3)
+    _WORKER["usage_error"] = RuntimeError("usage down")
+
+    with pytest.raises(Retry):
+        await service.run_summary_task({"job_try": 1}, CONV_ID.hex)
+
+    assert _WORKER["audits"][0].error_code == SummaryAuditErrorCode.LLM_ERROR
+
+
+async def test_usage_write_failure_does_not_block_commit(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["usage_return"] = None  # 写入器失败时返回 None
+
+    result = await service.run_summary_task({}, CONV_ID.hex)
+
+    assert result["ok"] is True
+    assert "commit_summary" in _WORKER["calls"]
+    payload = _WORKER["audits"][0]
+    assert payload.usage_record_id is None
+    assert payload.total_tokens == 10
+
+
+async def test_mark_failed_rejection_does_not_block_audit(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = RuntimeError("boom")
+    _WORKER["mark_failed"] = False
+
+    result = await service.run_summary_task({"job_try": 2}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "RuntimeError"}
+    assert _WORKER["audits"][0].error_code == SummaryAuditErrorCode.INTERNAL_ERROR
+    assert _WORKER["audits"][0].will_retry is False
+
+
+async def test_cancelled_generation_writes_usage_without_audit(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["cancel"] = True
+    _WORKER["partial_usage"] = SummaryUsage(total_tokens=3)
+    _WORKER["partial_completed"] = 1
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.run_summary_task({"job_try": 1}, CONV_ID.hex)
+
+    assert _WORKER["usages"][0]["status"] == 0
+    assert _WORKER["usages"][0]["total_tokens"] == 3
+    assert _WORKER["audits"] == []
+    assert "commit_summary" not in _WORKER["calls"]
+    assert "mark_failed" not in _WORKER["calls"]
+
+
+async def test_system_exit_is_not_handled_as_business_failure(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = SystemExit(2)
+
+    with pytest.raises(SystemExit):
+        await service.run_summary_task({}, CONV_ID.hex)
+
+    assert _WORKER["usages"] == []
+    assert _WORKER["audits"] == []
+
+
+def test_safe_error_text_keeps_known_reason_and_hides_unknown_message() -> None:
+    assert (
+        service._safe_error_text(SummaryInputError("cursor_not_found"))
+        == "SummaryInputError: cursor_not_found"
+    )
+    assert (
+        service._safe_error_text(SummaryLlmError(0, "TimeoutError"))
+        == "SummaryLlmError: batch 0: TimeoutError"
+    )
+    assert service._safe_error_text(RuntimeError("SECRET SUMMARY BODY")) == "RuntimeError"
+
+
+async def test_unexpected_error_does_not_persist_exception_message(monkeypatch) -> None:
+    _patch_worker(monkeypatch)
+    _setup_success()
+    _WORKER["generate_error"] = RuntimeError("SECRET SUMMARY BODY")
+
+    result = await service.run_summary_task({"job_try": 2}, CONV_ID.hex)
+
+    assert result == {"ok": False, "reason": "RuntimeError"}
+    audit = _WORKER["audits"][0]
+    assert audit.error_code == SummaryAuditErrorCode.INTERNAL_ERROR
+    assert audit.error_msg == "RuntimeError"
+    assert _WORKER["mark_failed_kwargs"]["error"] == "RuntimeError"

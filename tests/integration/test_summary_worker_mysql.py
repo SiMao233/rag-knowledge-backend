@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, inspect, select, text
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, engine
@@ -33,6 +33,7 @@ from app.modules.ai.model import AiConversation, AiMessage
 from app.modules.ai.summarization import service
 from app.modules.ai.summarization.model import (
     AiConversationSummary,
+    AiSummaryAudit,
     SummaryRequestOutcome,
     SummaryStatus,
 )
@@ -41,6 +42,7 @@ from app.modules.ai.summarization.repository import (
     ConversationSummaryRepository,
     utcnow,
 )
+from app.modules.usage.model import AiUsageRecord
 
 
 def _env_text(name: str, default: str = "") -> str:
@@ -68,6 +70,19 @@ class _FakeSummaryLlm:
         return SimpleNamespace(content=VALID_SUMMARY, usage_metadata=None)
 
 
+class _FailSecondBatchLlm:
+    """第一批成功、第二批抛错，用于验证部分批次用量。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def ainvoke(self, messages, **kwargs):
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError("boom")
+        return SimpleNamespace(content=VALID_SUMMARY, usage_metadata=None)
+
+
 async def _fake_resolve(db, conv_id, settings):
     return service._ModelSpec(
         code="summary-it-model",
@@ -80,11 +95,7 @@ async def _fake_resolve(db, conv_id, settings):
 
 @pytest.fixture
 async def summary_it_db_guard() -> None:
-    allowed = [
-        item.strip()
-        for item in _env_text("SUMMARY_IT_ALLOWED_DB").split(",")
-        if item.strip()
-    ]
+    allowed = [item.strip() for item in _env_text("SUMMARY_IT_ALLOWED_DB").split(",") if item.strip()]
     host = _env_text("SUMMARY_IT_DB_HOST")
     port_text = _env_text("SUMMARY_IT_DB_PORT")
 
@@ -108,15 +119,10 @@ async def summary_it_db_guard() -> None:
         pytest.exit("APP_ENV=production，拒绝在集成测试中使用生产配置", returncode=2)
 
     # 必须显式覆盖 DB_*，避免只开开关就回落到 .env 里的（可能是生产/共享）连接
-    missing = [
-        name
-        for name in ("DB_HOST", "DB_PORT", "DB_NAME")
-        if not _env_text(name)
-    ]
+    missing = [name for name in ("DB_HOST", "DB_PORT", "DB_NAME") if not _env_text(name)]
     if missing:
         pytest.exit(
-            f"必须显式设置 {'/'.join(missing)} 指向独立测试库，"
-            "拒绝使用 .env 中的连接配置",
+            f"必须显式设置 {'/'.join(missing)} 指向独立测试库，拒绝使用 .env 中的连接配置",
             returncode=2,
         )
 
@@ -127,8 +133,7 @@ async def summary_it_db_guard() -> None:
         )
     if settings.db_host != host or settings.db_port != port:
         pytest.exit(
-            "当前连接目标与 SUMMARY_IT_DB_HOST/PORT 不一致："
-            f"{settings.db_host}:{settings.db_port} != {host}:{port}",
+            f"当前连接目标与 SUMMARY_IT_DB_HOST/PORT 不一致：{settings.db_host}:{settings.db_port} != {host}:{port}",
             returncode=2,
         )
 
@@ -136,9 +141,7 @@ async def summary_it_db_guard() -> None:
         async with AsyncSessionLocal() as db:
             await db.execute(text("SELECT 1"))
     except Exception as exc:  # noqa: BLE001 - 连接/权限/网络问题都视为配置错误
-        pytest.exit(
-            f"测试数据库连接失败（{settings.db_name}）：{exc!r}", returncode=2
-        )
+        pytest.exit(f"测试数据库连接失败（{settings.db_name}）：{exc!r}", returncode=2)
 
 
 @pytest.fixture
@@ -157,9 +160,7 @@ async def summary_it_seed(summary_it_db_guard):
             db.add(agent)
             await db.flush()
 
-            conversation = AiConversation(
-                agent_id=agent.id, title="summary-it", status="active"
-            )
+            conversation = AiConversation(agent_id=agent.id, title="summary-it", status="active")
             db.add(conversation)
             await db.flush()
 
@@ -189,9 +190,10 @@ async def summary_it_seed(summary_it_db_guard):
 
     async with AsyncSessionLocal() as db:
         for conversation_id, agent_id in created:
-            await db.execute(
-                delete(AiConversation).where(AiConversation.id == conversation_id)
-            )
+            # 审计/用量均无外键，级联删不到，必须先按会话显式清理
+            await db.execute(delete(AiSummaryAudit).where(AiSummaryAudit.conversation_id == conversation_id))
+            await db.execute(delete(AiUsageRecord).where(AiUsageRecord.conversation_id == conversation_id))
+            await db.execute(delete(AiConversation).where(AiConversation.id == conversation_id))
             await db.execute(delete(Agent).where(Agent.id == agent_id))
         await db.commit()
     await engine.dispose()
@@ -201,9 +203,7 @@ async def summary_it_seed(summary_it_db_guard):
 def summary_it_runtime(monkeypatch):
     """固定模型/LLM 与入队；摘要生成仍走真实 generate_summary。"""
     monkeypatch.setattr(service, "_resolve_model", _fake_resolve)
-    monkeypatch.setattr(
-        service, "build_summary_llm", lambda *args, **kwargs: _FakeSummaryLlm()
-    )
+    monkeypatch.setattr(service, "build_summary_llm", lambda *args, **kwargs: _FakeSummaryLlm())
 
     from app.tasks import worker
 
@@ -232,22 +232,38 @@ async def _prepare_summary(conversation_id: UUID, target: UUID):
 
 async def _read_summary(conversation_id: UUID) -> AiConversationSummary:
     async with AsyncSessionLocal() as db:
-        record = await ConversationSummaryRepository(db).get_by_conversation(
-            conversation_id
-        )
+        record = await ConversationSummaryRepository(db).get_by_conversation(conversation_id)
         assert record is not None
         return record
 
 
-async def test_large_backlog_commits_incremental_prefixes(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def _read_audits(conversation_id: UUID) -> list[AiSummaryAudit]:
+    async with AsyncSessionLocal() as db:
+        rows = await db.execute(
+            select(AiSummaryAudit)
+            .where(AiSummaryAudit.conversation_id == conversation_id)
+            .order_by(AiSummaryAudit.started_at.asc())
+        )
+        return list(rows.scalars().all())
+
+
+async def _read_summary_usages(conversation_id: UUID) -> list[AiUsageRecord]:
+    async with AsyncSessionLocal() as db:
+        rows = await db.execute(
+            select(AiUsageRecord)
+            .where(
+                AiUsageRecord.conversation_id == conversation_id,
+                AiUsageRecord.call_type == "summary",
+            )
+            .order_by(AiUsageRecord.create_time.asc())
+        )
+        return list(rows.scalars().all())
+
+
+async def test_large_backlog_commits_incremental_prefixes(summary_it_seed, summary_it_runtime) -> None:
     conversation_id, messages = await summary_it_seed(30)
     target = messages[55].id
-    assert (
-        await _prepare_summary(conversation_id, target)
-        is SummaryRequestOutcome.REQUESTED
-    )
+    assert await _prepare_summary(conversation_id, target) is SummaryRequestOutcome.REQUESTED
 
     first = await service.run_summary_task({"job_id": "it-1"}, conversation_id.hex)
     assert first["ok"] is True
@@ -272,10 +288,20 @@ async def test_large_backlog_commits_incremental_prefixes(
     assert record.summary_version == 3
     assert len(summary_it_runtime) == 2
 
+    audits = await _read_audits(conversation_id)
+    usages = await _read_summary_usages(conversation_id)
+    assert len(audits) == len(usages) == 3
+    assert all(audit.status == "success" for audit in audits)
+    assert all(audit.will_retry is False for audit in audits)
+    assert len({audit.run_id for audit in audits}) == 3
+    assert all(usage.status == 1 for usage in usages)
+    usage_ids = {usage.id for usage in usages}
+    assert all(audit.usage_record_id in usage_ids for audit in audits)
+    usage_request_ids = {usage.request_id for usage in usages}
+    assert usage_request_ids == {f"summary:{audit.run_id.hex}" for audit in audits}
 
-async def test_concurrent_lease_acquire_only_one_wins(
-    summary_it_seed, summary_it_runtime
-) -> None:
+
+async def test_concurrent_lease_acquire_only_one_wins(summary_it_seed, summary_it_runtime) -> None:
     conversation_id, messages = await summary_it_seed(2)
     await _prepare_summary(conversation_id, messages[-1].id)
     version = 0
@@ -336,9 +362,7 @@ async def test_concurrent_lease_acquire_only_one_wins(
     assert renewed is False
 
 
-async def test_recover_stale_recovers_expired_and_skips_active(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def test_recover_stale_recovers_expired_and_skips_active(summary_it_seed, summary_it_runtime) -> None:
     now = utcnow()
     seeded = [await summary_it_seed(1) for _ in range(5)]
     expired_with_target, messages0 = seeded[0][0], seeded[0][1]
@@ -431,9 +455,7 @@ async def test_recover_stale_recovers_expired_and_skips_active(
     assert rows[new_pending].status == SummaryStatus.PENDING.value
 
 
-async def test_old_worker_cannot_overwrite_after_takeover(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def test_old_worker_cannot_overwrite_after_takeover(summary_it_seed, summary_it_runtime) -> None:
     conversation_id, messages = await summary_it_seed(2)
     target = messages[-1].id
     await _prepare_summary(conversation_id, target)
@@ -507,9 +529,7 @@ async def test_old_worker_cannot_overwrite_after_takeover(
     assert record.status == SummaryStatus.IDLE.value
 
 
-async def test_concurrent_request_keeps_newest_target(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def test_concurrent_request_keeps_newest_target(summary_it_seed, summary_it_runtime) -> None:
     conversation_id, messages = await summary_it_seed(3)
     older = messages[1].id
     newer = messages[3].id
@@ -520,9 +540,7 @@ async def test_concurrent_request_keeps_newest_target(
 
     async def _request(target: UUID):
         async with AsyncSessionLocal() as db:
-            outcome = await ConversationSummaryRepository(db).request(
-                conversation_id, target_message_id=target
-            )
+            outcome = await ConversationSummaryRepository(db).request(conversation_id, target_message_id=target)
             await db.commit()
             return outcome
 
@@ -534,9 +552,7 @@ async def test_concurrent_request_keeps_newest_target(
     assert SummaryRequestOutcome.REQUESTED in outcomes
 
 
-async def test_duplicate_execution_advances_once(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def test_duplicate_execution_advances_once(summary_it_seed, summary_it_runtime) -> None:
     conversation_id, messages = await summary_it_seed(2)
     target = messages[-1].id
     await _prepare_summary(conversation_id, target)
@@ -552,9 +568,7 @@ async def test_duplicate_execution_advances_once(
     assert record.covered_through_message_id == target
     assert record.covered_message_count == 4
     assert record.summary_content == VALID_SUMMARY
-    assert sum(
-        1 for result in results if result.get("ok") and "skipped" not in result
-    ) == 1
+    assert sum(1 for result in results if result.get("ok") and "skipped" not in result) == 1
     assert summary_it_runtime == []
 
     third = await service.run_summary_task({"job_id": "dup-c"}, conversation_id.hex)
@@ -563,9 +577,7 @@ async def test_duplicate_execution_advances_once(
     assert record.summary_version == 1
 
 
-async def test_duplicate_enqueue_is_idempotent(
-    summary_it_seed, summary_it_runtime
-) -> None:
+async def test_duplicate_enqueue_is_idempotent(summary_it_seed, summary_it_runtime) -> None:
     from app.tasks import worker
 
     conversation_id, messages = await summary_it_seed(2)
@@ -589,6 +601,53 @@ async def test_duplicate_enqueue_is_idempotent(
     assert record.summary_version == 1
     assert record.covered_through_message_id == target
     assert record.covered_message_count == 4
-    assert sum(
-        1 for result in results if result.get("ok") and "skipped" not in result
-    ) == 1
+    assert sum(1 for result in results if result.get("ok") and "skipped" not in result) == 1
+
+
+# ---- 阶段 5.6：审计表结构与部分批次用量 ----
+
+
+async def test_summary_audit_schema_shape() -> None:
+    def _inspect(sync_conn) -> dict:
+        inspector = inspect(sync_conn)
+        return {
+            "indexes": {item["name"] for item in inspector.get_indexes("ai_summary_audit")},
+            "unique": {item["name"] for item in inspector.get_unique_constraints("ai_summary_audit")},
+            "fks": inspector.get_foreign_keys("ai_summary_audit"),
+        }
+
+    async with engine.connect() as conn:
+        shape = await conn.run_sync(_inspect)
+
+    assert "ix_ai_summary_audit_request_id" in shape["indexes"]
+    assert "ix_ai_summary_audit_conversation_id" in shape["indexes"]
+    assert "uq_ai_summary_audit_run_id" in shape["unique"]
+    assert shape["fks"] == []
+
+
+async def test_partial_batch_failure_writes_partial_usage_and_keeps_cursor(
+    summary_it_seed, summary_it_runtime, monkeypatch
+) -> None:
+    conversation_id, messages = await summary_it_seed(10)
+    assert await _prepare_summary(conversation_id, messages[-1].id) is SummaryRequestOutcome.REQUESTED
+    monkeypatch.setattr(service, "build_summary_llm", lambda *args, **kwargs: _FailSecondBatchLlm())
+
+    result = await service.run_summary_task({"job_id": "it-partial"}, conversation_id.hex)
+
+    assert result == {"ok": False, "reason": "llm_error"}
+    record = await _read_summary(conversation_id)
+    assert record.covered_through_message_id is None
+    assert record.covered_message_count == 0
+    assert record.status == SummaryStatus.FAILED.value
+
+    audits = await _read_audits(conversation_id)
+    usages = await _read_summary_usages(conversation_id)
+    assert len(audits) == len(usages) == 1
+    assert usages[0].status == 0
+    assert usages[0].total_tokens > 0
+    assert audits[0].error_code == "LLM_ERROR"
+    assert audits[0].completed_batch_count == 1
+    assert audits[0].planned_batch_count == 2
+    # 缺少 job_try：安全降级为不重试
+    assert audits[0].will_retry is False
+    assert audits[0].usage_record_id == usages[0].id

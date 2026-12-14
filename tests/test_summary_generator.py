@@ -17,6 +17,8 @@ from app.modules.ai.summarization.generator import (
     SummaryOutputInvalidError,
     SummaryOversizedTurnError,
     SummaryResultTooLargeError,
+    SummaryUsage,
+    SummaryUsageMeter,
     build_summary_llm,
     generate_summary,
     plan_summary_batches,
@@ -96,9 +98,7 @@ class FakeSummaryLlm:
         if self.exc is not None:
             raise self.exc
         if len(self.replies) > 1:
-            return SimpleNamespace(
-                content=self.replies.pop(0), usage_metadata=self.usage
-            )
+            return SimpleNamespace(content=self.replies.pop(0), usage_metadata=self.usage)
         return SimpleNamespace(content=self.replies[0], usage_metadata=self.usage)
 
 
@@ -142,20 +142,12 @@ def test_render_turn_keeps_tool_output_and_sources() -> None:
 
 
 def test_result_rendered_only_when_output_empty() -> None:
-    with_output = _turn(
-        steps=(
-            SummaryStep(
-                kind="tool", name="t", output="模型看到的结果", result={"secret": 1}
-            ),
-        )
-    )
+    with_output = _turn(steps=(SummaryStep(kind="tool", name="t", output="模型看到的结果", result={"secret": 1}),))
     text = render_turn(with_output)
     assert "模型看到的结果" in text
     assert "secret" not in text
 
-    without_output = _turn(
-        steps=(SummaryStep(kind="tool", name="t", result={"rows": [1, 2]}),)
-    )
+    without_output = _turn(steps=(SummaryStep(kind="tool", name="t", result={"rows": [1, 2]}),))
     text = render_turn(without_output)
     assert "结构化结果" in text
     assert '{"rows":[1,2]}' in text
@@ -200,9 +192,7 @@ def test_invalid_turn_structure_is_rejected(turn) -> None:
 
 
 def test_result_char_limit_raises_budget_error() -> None:
-    turn = _turn(
-        steps=(SummaryStep(kind="tool", name="t", result={"data": "x" * 100}),)
-    )
+    turn = _turn(steps=(SummaryStep(kind="tool", name="t", result={"data": "x" * 100}),))
     with pytest.raises(SummaryResultTooLargeError) as exc:
         plan_summary_batches([turn], _budget(result_max_chars=10))
     assert isinstance(exc.value, SummaryBudgetError)
@@ -216,23 +206,15 @@ def test_result_token_limit_raises_budget_error() -> None:
 
 
 async def test_result_limit_fails_before_llm_call() -> None:
-    turn = _turn(
-        steps=(SummaryStep(kind="tool", name="t", result={"data": "x" * 100}),)
-    )
+    turn = _turn(steps=(SummaryStep(kind="tool", name="t", result={"data": "x" * 100}),))
     llm = FakeSummaryLlm()
     with pytest.raises(SummaryResultTooLargeError):
-        await generate_summary(
-            llm, None, [turn], _budget(result_max_chars=10), HeuristicTokenCounter()
-        )
+        await generate_summary(llm, None, [turn], _budget(result_max_chars=10), HeuristicTokenCounter())
     assert llm.calls == []
 
 
 def test_result_with_output_is_not_size_limited() -> None:
-    turn = _turn(
-        steps=(
-            SummaryStep(kind="tool", name="t", output="ok", result={"data": "x" * 100}),
-        )
-    )
+    turn = _turn(steps=(SummaryStep(kind="tool", name="t", output="ok", result={"data": "x" * 100}),))
     batches = plan_summary_batches([turn], _budget(result_max_chars=1))
     assert len(batches) == 1
 
@@ -317,9 +299,7 @@ def test_system_prompt_contains_sections_and_fact_rules() -> None:
 
 
 def test_build_prompt_without_existing_summary() -> None:
-    turn = _turn(
-        steps=(SummaryStep(kind="retrieval", name="knowledge_retrieval", output="片段"),)
-    )
+    turn = _turn(steps=(SummaryStep(kind="retrieval", name="knowledge_retrieval", output="片段"),))
     prompt = build_summary_prompt(None, [turn])
     assert "（无，首次生成）" in prompt
     assert "None" not in prompt
@@ -390,24 +370,18 @@ def test_single_batch_when_everything_fits() -> None:
 def test_split_by_token_budget() -> None:
     counter = FixedTextCounter()
     # 每个 Turn = 100（文本）+ 4*2（消息开销）= 108
-    batches = plan_summary_batches(
-        [_turn(), _turn(), _turn()], _budget(history_budget=250), counter
-    )
+    batches = plan_summary_batches([_turn(), _turn(), _turn()], _budget(history_budget=250), counter)
     assert [len(batch.turns) for batch in batches] == [2, 1]
 
 
 def test_split_by_max_turns() -> None:
-    batches = plan_summary_batches(
-        [_turn(), _turn(), _turn()], _budget(max_turns=2)
-    )
+    batches = plan_summary_batches([_turn(), _turn(), _turn()], _budget(max_turns=2))
     assert [len(batch.turns) for batch in batches] == [2, 1]
 
 
 def test_exactly_at_budget_is_included() -> None:
     counter = FixedTextCounter()
-    batches = plan_summary_batches(
-        [_turn(), _turn()], _budget(history_budget=216), counter
-    )
+    batches = plan_summary_batches([_turn(), _turn()], _budget(history_budget=216), counter)
     assert len(batches) == 1
     assert len(batches[0].turns) == 2
 
@@ -519,12 +493,7 @@ async def test_before_batch_error_aborts_without_partial_result() -> None:
 
 def test_validate_summary_accepts_fenced_output() -> None:
     raw = "```markdown\n" + VALID_SUMMARY + "\n```"
-    assert (
-        validate_summary(
-            raw, max_output_tokens=10000, counter=HeuristicTokenCounter()
-        )
-        == VALID_SUMMARY
-    )
+    assert validate_summary(raw, max_output_tokens=10000, counter=HeuristicTokenCounter()) == VALID_SUMMARY
 
 
 @pytest.mark.parametrize(
@@ -545,17 +514,13 @@ def test_validate_summary_accepts_fenced_output() -> None:
 )
 def test_validate_summary_rejects_invalid_structure(raw: str, reason: str) -> None:
     with pytest.raises(SummaryOutputInvalidError) as exc:
-        validate_summary(
-            raw, max_output_tokens=10000, counter=HeuristicTokenCounter()
-        )
+        validate_summary(raw, max_output_tokens=10000, counter=HeuristicTokenCounter())
     assert exc.value.reason == reason
 
 
 def test_validate_summary_rejects_too_long() -> None:
     with pytest.raises(SummaryOutputInvalidError) as exc:
-        validate_summary(
-            VALID_SUMMARY, max_output_tokens=5, counter=HeuristicTokenCounter()
-        )
+        validate_summary(VALID_SUMMARY, max_output_tokens=5, counter=HeuristicTokenCounter())
     assert exc.value.reason == "too_long"
 
 
@@ -563,9 +528,7 @@ def test_validate_summary_rejects_too_long() -> None:
 
 
 async def test_usage_complete_and_consistent() -> None:
-    llm = FakeSummaryLlm(
-        usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10}
-    )
+    llm = FakeSummaryLlm(usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10})
     result = await generate_summary(llm, None, [_turn()], _budget(), UsageCounter())
     assert result.usage.input_tokens == 5
     assert result.usage.output_tokens == 5
@@ -574,18 +537,14 @@ async def test_usage_complete_and_consistent() -> None:
 
 
 async def test_usage_total_above_sum_is_kept() -> None:
-    llm = FakeSummaryLlm(
-        usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 12}
-    )
+    llm = FakeSummaryLlm(usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 12})
     result = await generate_summary(llm, None, [_turn()], _budget(), UsageCounter())
     assert result.usage.total_tokens == 12
     assert result.usage.estimated is False
 
 
 async def test_usage_inconsistent_total_reestimates_all() -> None:
-    llm = FakeSummaryLlm(
-        usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 9}
-    )
+    llm = FakeSummaryLlm(usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 9})
     result = await generate_summary(llm, None, [_turn()], _budget(), UsageCounter())
     assert result.usage.input_tokens == 20
     assert result.usage.output_tokens == 10
@@ -672,3 +631,174 @@ def test_build_summary_llm_uses_independent_budget() -> None:
 def test_summary_config_rejects_non_positive(field: str) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: 0})
+
+
+# ---- 5. 阶段 5.6：部分批次用量累计 ----
+
+
+class _ScriptedLlm:
+    """按脚本返回成功 / 非法输出 / 异常，用于覆盖中途失败的部分 usage。"""
+
+    def __init__(self, outcomes, usage=None) -> None:
+        self.outcomes = list(outcomes)
+        self.usage = usage if usage is not None else {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+        self.calls = 0
+
+    async def ainvoke(self, messages, **kwargs):
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome == "bad":
+            return SimpleNamespace(content="not a summary", usage_metadata=self.usage)
+        return SimpleNamespace(content=VALID_SUMMARY, usage_metadata=self.usage)
+
+
+def _two_turns():
+    return [_turn(user=f"u{i}", assistant=f"a{i}") for i in range(2)]
+
+
+async def test_meter_first_batch_failure_records_nothing() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm([RuntimeError("boom")])
+
+    with pytest.raises(SummaryLlmError):
+        await generate_summary(
+            llm,
+            None,
+            _two_turns(),
+            _budget(max_turns=1),
+            UsageCounter(),
+            meter=meter,
+        )
+
+    assert meter.usage == SummaryUsage()
+    assert meter.completed_batches == 0
+
+
+async def test_meter_keeps_first_batch_usage_when_second_invoke_fails() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm(["ok", RuntimeError("boom")])
+
+    with pytest.raises(SummaryLlmError):
+        await generate_summary(
+            llm,
+            None,
+            _two_turns(),
+            _budget(max_turns=1),
+            UsageCounter(),
+            meter=meter,
+        )
+
+    assert meter.usage == SummaryUsage(input_tokens=1, output_tokens=2, total_tokens=3, estimated=False)
+    assert meter.completed_batches == 1
+
+
+async def test_meter_counts_invalid_output_tokens_but_not_completed() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm(["ok", "bad"])
+
+    with pytest.raises(SummaryOutputInvalidError):
+        await generate_summary(
+            llm,
+            None,
+            _two_turns(),
+            _budget(max_turns=1),
+            UsageCounter(),
+            meter=meter,
+        )
+
+    assert meter.usage == SummaryUsage(input_tokens=2, output_tokens=4, total_tokens=6, estimated=False)
+    assert meter.completed_batches == 1
+
+
+async def test_meter_accumulates_all_successful_batches_before_last_failure() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm(["ok", "ok", RuntimeError("boom")])
+
+    with pytest.raises(SummaryLlmError):
+        await generate_summary(
+            llm,
+            None,
+            [_turn(user=f"u{i}", assistant=f"a{i}") for i in range(3)],
+            _budget(max_turns=1),
+            UsageCounter(),
+            meter=meter,
+        )
+
+    assert meter.usage == SummaryUsage(input_tokens=2, output_tokens=4, total_tokens=6, estimated=False)
+    assert meter.completed_batches == 2
+
+
+async def test_meter_matches_result_usage_when_all_batches_succeed() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm(["ok", "ok"])
+
+    result = await generate_summary(
+        llm,
+        None,
+        _two_turns(),
+        _budget(max_turns=1),
+        UsageCounter(),
+        meter=meter,
+    )
+
+    assert meter.usage == result.usage
+    assert meter.completed_batches == result.batch_count == 2
+    assert result.usage.total_tokens >= (result.usage.input_tokens + result.usage.output_tokens)
+
+
+async def test_meter_marks_estimated_and_keeps_total_consistent() -> None:
+    meter = SummaryUsageMeter()
+    llm = _ScriptedLlm(["ok"], usage=None)
+    llm.usage = None
+
+    result = await generate_summary(
+        llm,
+        None,
+        [_turn()],
+        _budget(max_turns=1),
+        UsageCounter(),
+        meter=meter,
+    )
+
+    assert result.usage.estimated is True
+    assert meter.usage.total_tokens >= (meter.usage.input_tokens + meter.usage.output_tokens)
+
+
+class _RaiseOnSecondRequestCounter(HeuristicTokenCounter):
+    """第一次请求计数正常，记账阶段（第二次）抛错。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def count_text(self, text: str) -> int:
+        return 10
+
+    def count_request(self, *, system_text, messages, tools) -> int:
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError("counter down")
+        return 20
+
+
+class _NoUsageBadLlm:
+    async def ainvoke(self, messages, **kwargs):
+        return SimpleNamespace(content="not a summary", usage_metadata=None)
+
+
+async def test_invalid_output_keeps_original_error_when_usage_read_fails() -> None:
+    """记账失败不得覆盖 SummaryOutputInvalidError（否则会误判为可重试的内部错误）。"""
+    meter = SummaryUsageMeter()
+
+    with pytest.raises(SummaryOutputInvalidError):
+        await generate_summary(
+            _NoUsageBadLlm(),
+            None,
+            [_turn()],
+            _budget(max_turns=1),
+            _RaiseOnSecondRequestCounter(),
+            meter=meter,
+        )
+
+    assert meter.usage == SummaryUsage()

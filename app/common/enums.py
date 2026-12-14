@@ -137,6 +137,7 @@ class UsageCallType(BaseEnum):
     CHAT = "chat"             # 对话（纯 RAG / 普通对话）
     TOOL = "tool"             # 工具（智能体）模式
     EMBEDDING = "embedding"   # 向量化（第二期接入）
+    SUMMARY = "summary"       # 会话摘要（后台 Worker）
 
 
 class UsageDimension(BaseEnum):

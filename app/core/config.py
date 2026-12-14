@@ -185,6 +185,8 @@ class Settings(BaseSettings):
     ai_summary_trigger_timeout_ms: int = Field(default=1000, gt=0)
     # ARQ 最大尝试次数（1 = 不重试）
     ai_summary_max_tries: int = Field(default=2, gt=0)
+    # 摘要审计/用量旁路写入超时（毫秒）；失败只记日志
+    ai_summary_audit_timeout_ms: int = Field(default=1000, gt=0)
 
     # ---- 联网搜索（web_search 工具）----
     # 搜索服务 API Key（Tavily / 阿里云百炼 / 博查等，.env 注入，勿硬编码）

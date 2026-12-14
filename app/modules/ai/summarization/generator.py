@@ -7,10 +7,11 @@
 
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from loguru import logger
 
 from app.common.enums import BaseEnum
 from app.core.config import Settings, get_settings
@@ -47,6 +48,7 @@ __all__ = [
     "SummaryResultTooLargeError",
     "SummaryStep",
     "SummaryUsage",
+    "SummaryUsageMeter",
     "Turn",
     "build_summary_llm",
     "generate_summary",
@@ -108,8 +110,7 @@ class SummaryResultTooLargeError(SummaryBudgetError):
         self.max_characters = max_characters
         self.max_tokens = max_tokens
         super().__init__(
-            f"result of {step_name} is {characters} chars / {tokens} tokens "
-            f"(limits {max_characters} / {max_tokens})"
+            f"result of {step_name} is {characters} chars / {tokens} tokens (limits {max_characters} / {max_tokens})"
         )
 
 
@@ -135,9 +136,7 @@ class SummaryLlmError(SummaryError):
     def __init__(self, batch_index: int, detail: str = "") -> None:
         self.batch_index = batch_index
         self.detail = detail
-        super().__init__(
-            f"batch {batch_index}: {detail}" if detail else f"batch {batch_index}"
-        )
+        super().__init__(f"batch {batch_index}: {detail}" if detail else f"batch {batch_index}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +175,30 @@ class SummaryResult:
     usage: SummaryUsage
 
 
+@dataclass
+class SummaryUsageMeter:
+    """生成过程中的可变累计器；异常路径下 Worker 仍可读取已消耗的用量。
+
+    - ``record_usage``：按批累计 input/output/total，任一 estimated 则最终 estimated；
+      合并后保证 ``total >= input + output``。
+    - ``completed_batches``：只在输出校验通过后 +1；校验失败只累计 token。
+    """
+
+    usage: SummaryUsage = field(default_factory=SummaryUsage)
+    completed_batches: int = 0
+
+    def record_usage(self, usage: SummaryUsage) -> None:
+        merged = _merge_usage(self.usage, usage)
+        if merged.total_tokens < merged.input_tokens + merged.output_tokens:
+            merged = SummaryUsage(
+                input_tokens=merged.input_tokens,
+                output_tokens=merged.output_tokens,
+                total_tokens=merged.input_tokens + merged.output_tokens,
+                estimated=merged.estimated,
+            )
+        self.usage = merged
+
+
 # ---- 预算解析 ----
 
 
@@ -188,15 +211,9 @@ def resolve_summary_budget(
     settings = settings or get_settings()
     counter = counter or default_token_counter()
 
-    window = (
-        context_window
-        if context_window and context_window > 0
-        else settings.ai_context_default_window
-    )
+    window = context_window if context_window and context_window > 0 else settings.ai_context_default_window
     if window <= 0:
-        raise SummaryConfigError(
-            SummaryConfigReason.WINDOW_TOO_SMALL, f"window={window}"
-        )
+        raise SummaryConfigError(SummaryConfigReason.WINDOW_TOO_SMALL, f"window={window}")
 
     max_output = settings.ai_summary_max_output_tokens
     reserve = settings.ai_summary_reserve_tokens
@@ -209,9 +226,7 @@ def resolve_summary_budget(
 
     input_limit = min(settings.ai_summary_max_input_tokens, available)
     if input_limit <= 0:
-        raise SummaryConfigError(
-            SummaryConfigReason.INVALID_BUDGET, f"input_limit={input_limit}"
-        )
+        raise SummaryConfigError(SummaryConfigReason.INVALID_BUDGET, f"input_limit={input_limit}")
 
     # 请求固定开销：系统提示词 + 协议开销 + prompt 框架（含首次占位文本）
     fixed_tokens = (
@@ -260,9 +275,7 @@ def _validate_turn(turn: Turn) -> None:
             raise SummaryInputError(f"invalid_step_kind:{step.kind}")
 
 
-def _validate_result_sizes(
-    turn: Turn, budget: SummaryBudget, counter: TokenCounter
-) -> None:
+def _validate_result_sizes(turn: Turn, budget: SummaryBudget, counter: TokenCounter) -> None:
     assistant = turn[1]
     for step in assistant.steps:
         if step.output or step.result is None:
@@ -273,10 +286,7 @@ def _validate_result_sizes(
             raise SummaryInputError("result_not_serializable") from exc
         characters = len(text)
         tokens = counter.count_text(text)
-        if (
-            characters > budget.result_max_chars
-            or tokens > budget.result_max_tokens
-        ):
+        if characters > budget.result_max_chars or tokens > budget.result_max_tokens:
             raise SummaryResultTooLargeError(
                 step.name,
                 characters,
@@ -287,9 +297,7 @@ def _validate_result_sizes(
 
 
 def _count_turn(turn: Turn, counter: TokenCounter) -> int:
-    return counter.count_text(render_turn(turn) + "\n\n") + MESSAGE_OVERHEAD_TOKENS * len(
-        turn
-    )
+    return counter.count_text(render_turn(turn) + "\n\n") + MESSAGE_OVERHEAD_TOKENS * len(turn)
 
 
 def plan_summary_batches(
@@ -327,10 +335,7 @@ def plan_summary_batches(
         tokens = _count_turn(turn, counter)
         if tokens > budget.history_budget:
             raise SummaryOversizedTurnError(index, tokens, budget.history_budget)
-        if current and (
-            current_tokens + tokens > budget.history_budget
-            or len(current) >= budget.max_turns
-        ):
+        if current and (current_tokens + tokens > budget.history_budget or len(current) >= budget.max_turns):
             batches.append(SummaryBatch(tuple(current), current_tokens))
             current = []
             current_tokens = 0
@@ -353,9 +358,7 @@ def _strip_fence(raw: str) -> str:
     return match.group(1).strip() if match else text
 
 
-def validate_summary(
-    raw: str, *, max_output_tokens: int, counter: TokenCounter
-) -> str:
+def validate_summary(raw: str, *, max_output_tokens: int, counter: TokenCounter) -> str:
     """校验六段结构；只保证格式可解析，不代表内容真实或可信。"""
     content = _strip_fence(raw or "").strip()
     if not content:
@@ -368,9 +371,7 @@ def validate_summary(
     if first.strip() != f"## {REQUIRED_SECTIONS[0]}":
         raise SummaryOutputInvalidError("preamble")
 
-    headings = tuple(
-        line[3:].strip() for line in lines if line.startswith("## ")
-    )
+    headings = tuple(line[3:].strip() for line in lines if line.startswith("## "))
     if headings != REQUIRED_SECTIONS:
         raise SummaryOutputInvalidError("structure")
     return content
@@ -390,9 +391,7 @@ def build_summary_llm(
 ) -> ReasoningChatOpenAI:
     """构造摘要专用客户端：温度 0、禁用 SDK 重试、预算与超时独立。"""
     if not (model or "").strip():
-        raise SummaryConfigError(
-            SummaryConfigReason.LLM_NOT_CONFIGURED, "model is empty"
-        )
+        raise SummaryConfigError(SummaryConfigReason.LLM_NOT_CONFIGURED, "model is empty")
     settings = get_settings()
     return ReasoningChatOpenAI(
         model=model,
@@ -413,9 +412,7 @@ def _as_non_negative_int(value: Any) -> int | None:
     return value
 
 
-def _read_usage(
-    response: Any, prompt: str, content: str, counter: TokenCounter
-) -> SummaryUsage:
+def _read_usage(response: Any, prompt: str, content: str, counter: TokenCounter) -> SummaryUsage:
     meta = getattr(response, "usage_metadata", None)
     raw = meta if isinstance(meta, dict) else {}
     input_tokens = _as_non_negative_int(raw.get("input_tokens"))
@@ -479,6 +476,7 @@ async def generate_summary(
     *,
     pending_users: Sequence[SummaryMessage] = (),
     before_batch: Callable[[int], Awaitable[None]] | None = None,
+    meter: SummaryUsageMeter | None = None,
 ) -> SummaryResult:
     """按批次串行生成完整摘要；任一批失败即抛出，不返回部分结果。
 
@@ -487,16 +485,17 @@ async def generate_summary(
 
     ``before_batch`` 在每批 LLM 调用前执行（Worker 用它续租）；回调抛异常时
     立即中止、不返回部分结果。回调位于 LLM 异常包装之外，异常类型不会被改写。
+
+    ``meter`` 是调用方持有的可变累计器：即使中途抛异常，已成功调用的 Usage
+    仍可在异常后读取（用于部分批次计费），但不改变“任一批失败整体失败”的语义。
     """
     counter = counter or default_token_counter()
     if llm is None:
-        raise SummaryConfigError(
-            SummaryConfigReason.LLM_NOT_CONFIGURED, "llm is None"
-        )
+        raise SummaryConfigError(SummaryConfigReason.LLM_NOT_CONFIGURED, "llm is None")
 
     batches = plan_summary_batches(turns, budget, counter)
     summary = (existing_summary or "").strip()
-    usage = SummaryUsage()
+    meter = meter or SummaryUsageMeter()
 
     for index, batch in enumerate(batches):
         if before_batch is not None:
@@ -511,8 +510,7 @@ async def generate_summary(
         if request_tokens > budget.input_limit:
             raise SummaryConfigError(
                 SummaryConfigReason.INVALID_BUDGET,
-                f"batch={index} request_tokens={request_tokens} "
-                f"> input_limit={budget.input_limit}",
+                f"batch={index} request_tokens={request_tokens} > input_limit={budget.input_limit}",
             )
 
         messages = [
@@ -524,16 +522,29 @@ async def generate_summary(
         except Exception as exc:  # noqa: BLE001 - 统一包装为可分类的摘要异常
             raise SummaryLlmError(index, type(exc).__name__) from exc
 
-        summary = validate_summary(
-            chunk_text(response),
-            max_output_tokens=budget.max_output_tokens,
-            counter=counter,
-        )
-        usage = _merge_usage(usage, _read_usage(response, prompt, summary, counter))
+        raw = chunk_text(response)
+        try:
+            summary = validate_summary(
+                raw,
+                max_output_tokens=budget.max_output_tokens,
+                counter=counter,
+            )
+        except SummaryOutputInvalidError:
+            # 该批调用已实际消耗 token：先记账再抛，避免部分批次用量丢失。
+            # 记账失败不得覆盖原始输出错误。
+            try:
+                meter.record_usage(_read_usage(response, prompt, raw, counter))
+            except Exception:  # noqa: BLE001 - 旁路记账，失败只记日志
+                logger.bind(
+                    event="ai_summary.usage_meter_failed", batch_index=index
+                ).exception("摘要批次用量记账失败 batch={}", index)
+            raise
+        meter.record_usage(_read_usage(response, prompt, summary, counter))
+        meter.completed_batches += 1
 
     return SummaryResult(
         summary=summary,
         summary_token_count=counter.count_text(summary),
         batch_count=len(batches),
-        usage=usage,
+        usage=meter.usage,
     )

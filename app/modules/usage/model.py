@@ -57,7 +57,7 @@ class AiUsageRecord(TimestampMixin, Base):
     total_cost: Mapped[Decimal] = mapped_column(Numeric(18, 6), default=0, nullable=False)
 
     # ---- 上下文 ----
-    # 调用类型：chat（对话）/ tool（工具模式）/ embedding（向量化，第二期接入）
+    # 调用类型：chat（对话）/ tool（工具模式）/ embedding（向量化，第二期接入）/ summary（摘要）
     call_type: Mapped[str] = mapped_column(String(16), default="chat", nullable=False)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)  # 1成功 0失败

@@ -11,7 +11,7 @@ from app.modules.ai.audit.model import AiChatAudit
 from app.modules.ai.model import AiConversation, AiMessage
 
 # AI 会话摘要
-from app.modules.ai.summarization.model import AiConversationSummary
+from app.modules.ai.summarization.model import AiConversationSummary, AiSummaryAudit
 
 # 文件
 from app.modules.file.model import SysFile
@@ -53,6 +53,7 @@ __all__ = [
     "AiConversation",
     "AiMessage",
     "AiConversationSummary",
+    "AiSummaryAudit",
     "AiChatAudit",
     "AiUsageRecord",
 ]

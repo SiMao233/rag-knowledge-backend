@@ -240,7 +240,7 @@ def _business_data_query_tool(tool_ctx: ToolContext | None):
         过滤条件（都可选，可同时给，多个条件之间是「并且」的关系；留空表示不过滤）：
         agent_name / model_code / organization_name / provider_code / username 按对应名称
         **包含**匹配（organization_name 匹配当前组织名）；status=success 只看成功、
-        failed 只看失败；call_type=chat 对话 / tool 工具模式 / embedding 向量化。
+        failed 只看失败；call_type=chat 对话 / tool 工具模式 / embedding 向量化 / summary 摘要。
 
         返回摘要 + markdown 表格：数字必须逐字引用；未出现的分组表示该区间内无数据。
         数据范围由服务端按当前用户权限强制注入，无法通过参数绕过。

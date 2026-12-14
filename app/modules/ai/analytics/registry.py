@@ -178,6 +178,7 @@ _CALL_TYPE_LABELS: dict[UsageCallType, str] = {
     UsageCallType.CHAT: "对话",
     UsageCallType.TOOL: "工具模式",
     UsageCallType.EMBEDDING: "向量化",
+    UsageCallType.SUMMARY: "摘要",
 }
 
 

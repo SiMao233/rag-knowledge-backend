@@ -184,7 +184,12 @@ def test_enum_filter_specs_align_with_existing_enums() -> None:
     assert FILTER_SPECS[FilterCode.STATUS].enum is StatusFilter
     assert [item.value for item in StatusFilter] == ["success", "failed"]
     assert FILTER_SPECS[FilterCode.CALL_TYPE].enum is UsageCallType
-    assert [item.value for item in UsageCallType] == ["chat", "tool", "embedding"]
+    assert [item.value for item in UsageCallType] == [
+        "chat",
+        "tool",
+        "embedding",
+        "summary",
+    ]
 
 
 def test_name_filters_are_absent_until_provided() -> None:
@@ -225,7 +230,7 @@ def test_unknown_enum_filter_values_are_rejected_with_allowed_values() -> None:
 
     with pytest.raises(AnalyticsError) as call_type_exc:
         build_filters(call_type="rerank")
-    assert "chat、tool、embedding" in str(call_type_exc.value)
+    assert "chat、tool、embedding、summary" in str(call_type_exc.value)
 
 
 # ---- 多指标归一与图形建议（阶段 5）----
