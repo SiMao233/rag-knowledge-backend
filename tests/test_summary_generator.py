@@ -344,18 +344,54 @@ async def test_pending_users_only_in_last_batch() -> None:
     assert "未完成的用户请求" in llm.calls[1][1].content
 
 
-async def test_pending_users_overflow_raises_invalid_budget() -> None:
+class PromptLengthCounter(HeuristicTokenCounter):
+    """count_request 按字符数计，便于构造「刚好装不下 pending」的预算。"""
+
+    def count_request(self, *, system_text, messages, tools) -> int:
+        return len(system_text) + sum(len(message.content) for message in messages)
+
+
+async def test_pending_users_are_truncated_to_remaining_budget() -> None:
+    counter = PromptLengthCounter()
+    turn = _turn()
+    base = len(SUMMARY_SYSTEM_PROMPT) + len(build_summary_prompt(None, [turn]))
     llm = FakeSummaryLlm()
-    with pytest.raises(SummaryConfigError) as exc:
-        await generate_summary(
-            llm,
-            None,
-            [_turn()],
-            _budget(input_limit=100),
-            pending_users=(SummaryMessage(role="user", content="x" * 500),),
-        )
-    assert exc.value.reason is SummaryConfigReason.INVALID_BUDGET
-    assert llm.calls == []
+
+    await generate_summary(
+        llm,
+        None,
+        [turn],
+        _budget(input_limit=base + 50),
+        counter,
+        pending_users=(SummaryMessage(role="user", content="x" * 500),),
+    )
+
+    prompt = llm.calls[0][1].content
+    assert "未完成的用户请求" in prompt
+    assert "内容过长，已截断" in prompt
+    assert "x" * 500 not in prompt
+    assert len(SUMMARY_SYSTEM_PROMPT) + len(prompt) <= base + 50
+
+
+async def test_pending_users_dropped_when_marker_does_not_fit() -> None:
+    counter = PromptLengthCounter()
+    turn = _turn()
+    base = len(SUMMARY_SYSTEM_PROMPT) + len(build_summary_prompt(None, [turn]))
+    llm = FakeSummaryLlm()
+
+    await generate_summary(
+        llm,
+        None,
+        [turn],
+        _budget(input_limit=base + 10),
+        counter,
+        pending_users=(SummaryMessage(role="user", content="x" * 500),),
+    )
+
+    prompt = llm.calls[0][1].content
+    assert "未完成的用户请求" not in prompt
+    assert "内容过长，已截断" not in prompt
+    assert len(SUMMARY_SYSTEM_PROMPT) + len(prompt) <= base + 10
 
 
 # ---- 5. 分批 ----
@@ -386,11 +422,36 @@ def test_exactly_at_budget_is_included() -> None:
     assert len(batches[0].turns) == 2
 
 
-def test_oversized_single_turn_raises_budget_error() -> None:
+def test_oversized_single_turn_is_its_own_batch() -> None:
     counter = FixedTextCounter()
-    with pytest.raises(SummaryOversizedTurnError) as exc:
-        plan_summary_batches([_turn()], _budget(history_budget=50), counter)
-    assert isinstance(exc.value, SummaryBudgetError)
+    batches = plan_summary_batches([_turn(), _turn()], _budget(history_budget=50), counter)
+    assert [len(batch.turns) for batch in batches] == [1, 1]
+
+
+async def test_generate_truncates_oversized_turn_prompt() -> None:
+    counter = HeuristicTokenCounter()
+    llm = FakeSummaryLlm()
+    huge = "长" * 500
+
+    result = await generate_summary(
+        llm, None, [_turn(user=huge)], _budget(history_budget=50), counter
+    )
+
+    assert result.batch_count == 1
+    prompt = llm.calls[0][1].content
+    assert huge not in prompt
+    assert "内容过长，已截断" in prompt
+
+
+async def test_generate_raises_if_truncation_marker_does_not_fit() -> None:
+    with pytest.raises(SummaryOversizedTurnError):
+        await generate_summary(
+            FakeSummaryLlm(),
+            None,
+            [_turn()],
+            _budget(history_budget=50),
+            FixedTextCounter(),
+        )
 
 
 def test_empty_turns_is_input_error() -> None:

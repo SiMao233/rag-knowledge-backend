@@ -252,6 +252,27 @@ async def test_history_window_applies_to_full_and_post_summary(
     assert reason is None
 
 
+async def test_history_rounds_zero_disables_loaded_history(
+    monkeypatch: pytest.MonkeyPatch, summary_enabled
+) -> None:
+    monkeypatch.setattr(summary_enabled, "ai_max_history_rounds", 0)
+    service = ConversationService(db=None)  # type: ignore[arg-type]
+    messages = [
+        _msg("user", "u1"),
+        _msg("assistant", "a1"),
+        _msg("user", "u2"),
+        _msg("assistant", "a2"),
+    ]
+    summary = _summary(messages[1].id)
+
+    full, post, actual, reason = await _load(service, messages, summary=summary)
+
+    assert full == []
+    assert post == []
+    assert actual is summary
+    assert reason is None
+
+
 async def test_resolve_for_chat_returns_chat_turn_context(summary_enabled) -> None:
     service = ConversationService(db=None)  # type: ignore[arg-type]
     agent_id, user_id, conv_id = uuid4(), uuid4(), uuid4()

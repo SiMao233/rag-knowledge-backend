@@ -515,7 +515,7 @@ async def test_recover_stale_skips_when_conditional_update_loses_race() -> None:
     assert recovered == []
 
 
-async def test_recover_stale_collects_stale_pending_without_writing() -> None:
+async def test_recover_stale_collects_stale_pending_and_touches_update_time() -> None:
     conv_id = uuid4()
     session = _RecoverSession(
         [
@@ -524,7 +524,8 @@ async def test_recover_stale_collects_stale_pending_without_writing() -> None:
                 conversation_id=conv_id,
                 requested=uuid4(),
             )
-        ]
+        ],
+        rowcounts=[1],
     )
     repo = ConversationSummaryRepository(session)
 
@@ -533,6 +534,31 @@ async def test_recover_stale_collects_stale_pending_without_writing() -> None:
     )
 
     assert recovered == [conv_id]
-    # 只有候选查询，没有 UPDATE
-    assert len(session.statements) == 1
-    assert "update_time" in str(session.statements[0])
+    assert len(session.statements) == 2
+    update_sql = str(session.statements[1])
+    assert "update_time" in update_sql
+    assert "ai_conversation_summary.status" in update_sql
+    params = session.statements[1].compile().params
+    assert params["update_time"] == NOW
+    assert SummaryStatus.PENDING.value in params.values()
+
+
+async def test_recover_stale_pending_loses_race_not_enqueued() -> None:
+    conv_id = uuid4()
+    session = _RecoverSession(
+        [
+            _candidate(
+                status=SummaryStatus.PENDING.value,
+                conversation_id=conv_id,
+                requested=uuid4(),
+            )
+        ],
+        rowcounts=[0],
+    )
+    repo = ConversationSummaryRepository(session)
+
+    recovered = await repo.recover_stale(
+        now=NOW, pending_before=NOW - timedelta(seconds=330), limit=100
+    )
+
+    assert recovered == []

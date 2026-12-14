@@ -24,6 +24,35 @@ from app.modules.ai.summarization.model import (
 )
 from app.modules.ai.summarization.repository import ConversationSummaryRepository
 
+# 每条消息最多占 2 条；4 倍余量容忍 pending user / 孤立 assistant。
+_SUMMARY_MESSAGES_PER_TURN = 4
+
+
+def summary_load_limit(settings: Settings) -> int:
+    """Worker 单次加载上限；触发读取与 Worker 共用同一口径。"""
+    return (
+        settings.ai_summary_max_batches_per_run
+        * settings.ai_summary_batch_max_turns
+        * _SUMMARY_MESSAGES_PER_TURN
+    )
+
+
+def summary_trigger_load_limit(settings: Settings) -> int:
+    """触发读取窗口：不小于 Worker 窗口，并覆盖触发阈值所需轮数。
+
+    窗口满说明后面还有积压，触发直接按窗口选取目标，不再扫描全部未摘要
+    历史；否则长会话或摘要故障时，聊天响应会为了 Token 估算拖到超时。
+    """
+    threshold_turns = (
+        settings.ai_summary_trigger_turns
+        + settings.ai_summary_keep_recent_turns
+        + 1
+    )
+    return max(
+        summary_load_limit(settings),
+        threshold_turns * _SUMMARY_MESSAGES_PER_TURN,
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class TurnSelection:
@@ -111,7 +140,11 @@ async def select_summary_target(
     message_id: UUID,
     settings: Settings,
 ) -> UUID | None:
-    """只读判断本次落库后是否应触发；不写库。"""
+    """只读判断本次落库后是否应触发；不写库。
+
+    读取有界：窗口满说明后面还有积压，按窗口选取可摘要前缀；只有积压
+    全部装入窗口时才做完整的阈值判断。
+    """
     if not settings.ai_summary_enabled:
         return None
 
@@ -119,7 +152,11 @@ async def select_summary_target(
         conversation_id
     )
     cursor = record.covered_through_message_id if record is not None else None
-    messages = await MessageRepository(db).list_after(conversation_id, cursor)
+    load_limit = summary_trigger_load_limit(settings)
+    # 多读一条：只有真的还有后续，才算“窗口满”，避免恰好等于窗口时误判。
+    messages = await MessageRepository(db).list_after(
+        conversation_id, cursor, limit=load_limit + 1
+    )
     if messages is None:
         logger.bind(
             event="ai_summary.trigger.cursor_not_found",
@@ -127,10 +164,18 @@ async def select_summary_target(
             cursor_message_id=cursor,
         ).warning("摘要游标消息不存在，跳过本次触发")
         return None
+
+    window_full = len(messages) > load_limit
+    if window_full:
+        messages = messages[:load_limit]
+    selection = pair_complete_turns(messages)
+    if window_full:
+        # 窗口已满：还有更多未摘要消息。窗口本身就是下一个处理单元，
+        # 不再要求触发消息在窗口内，也不再估算整个积压的 Token。
+        return select_target(selection, settings.ai_summary_keep_recent_turns)
+
     if message_id not in {message.id for message in messages}:
         return None
-
-    selection = pair_complete_turns(messages)
     if not should_trigger(selection, settings):
         return None
     return select_target(selection, settings.ai_summary_keep_recent_turns)

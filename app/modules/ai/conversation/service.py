@@ -189,7 +189,7 @@ class ConversationService:
     ]:
         """加载最近 N 轮历史；摘要可用时额外返回游标后的最近 N 轮。"""
         settings = get_settings()
-        limit = settings.ai_max_history_rounds * 2
+        limit = max(0, settings.ai_max_history_rounds) * 2
         # shortcut: list_by_conversation() 无 LIMIT，长会话全量加载；后续改为
         # “先定位游标/最近窗口再取子集”，并评估分页与索引。当前仅告警不阻断。
         logger.bind(
@@ -214,7 +214,7 @@ class ConversationService:
                 len(messages),
             )
 
-        full = [(m.role, m.content) for m in messages[-limit:]]
+        full = [(m.role, m.content) for m in messages[-limit:]] if limit else []
         if not settings.ai_summary_enabled:
             return full, None, None, None
 
@@ -228,7 +228,7 @@ class ConversationService:
         if not is_complete_turn_assistant(messages, len(covered) - 1):
             return full, None, None, SummaryFallbackReason.CURSOR_INVALID.value
 
-        post = [(m.role, m.content) for m in uncovered[-limit:]]
+        post = [(m.role, m.content) for m in uncovered[-limit:]] if limit else []
         return full, post, summary, None
 
     async def _load_summary(

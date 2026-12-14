@@ -273,6 +273,7 @@ class ConversationSummaryRepository(BaseRepository):
         用列查询 + 条件 UPDATE 重校验，不做 ``FOR UPDATE``：表上没有
         status/lease 索引，锁定扫描会阻塞无关会话；重复入队由 acquire_lease
         的 CAS 吸收。恢复不动 summary_version 与 requested。
+        PENDING 行入队前条件 touch ``update_time``，避免每轮巡检重复入队。
 
         shortcut: 无 (status, lease_expires_at) 索引，表规模大或巡检变慢时
         再补 migration。
@@ -308,7 +309,21 @@ class ConversationSummaryRepository(BaseRepository):
         enqueue_ids: list[UUID] = []
         for row in rows:
             if row.status == SummaryStatus.PENDING.value:
-                enqueue_ids.append(row.conversation_id)
+                # 条件 touch update_time：下一轮巡检至少等一个租约周期，
+                # 避免 Worker 停机/队列积压时每 5 分钟重复入队。
+                result = await self.db.execute(
+                    update(AiConversationSummary)
+                    .where(
+                        AiConversationSummary.id == row.id,
+                        AiConversationSummary.status == SummaryStatus.PENDING.value,
+                        AiConversationSummary.requested_through_message_id.is_not(
+                            None
+                        ),
+                    )
+                    .values(update_time=now)
+                )
+                if result.rowcount == 1:
+                    enqueue_ids.append(row.conversation_id)
                 continue
 
             # RUNNING：UPDATE 再次校验状态与租约，避免覆盖刚续租/刚提交的 Worker

@@ -575,9 +575,9 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 event="ai_context.plan.detail",
                 request_id=ctx.request_id,
             ).debug(
-                "上下文预算明细 hits={} sources={}",
-                plan.hits,
-                plan.sources,
+                "上下文预算明细 hit_count={} source_count={}",
+                len(plan.hits),
+                len(plan.sources),
             )
             if plan.stats.summary_fallback_reason in SUMMARY_FALLBACK_WARN_REASONS:
                 logger.bind(

@@ -364,9 +364,9 @@ class AiChatService:
                     event="ai_context.plan.detail",
                     request_id=request_id,
                 ).debug(
-                    "上下文预算明细 hits={} sources={}",
-                    plan.hits,
-                    plan.sources,
+                    "上下文预算明细 hit_count={} source_count={}",
+                    len(plan.hits),
+                    len(plan.sources),
                 )
                 if (
                     plan.stats.summary_fallback_reason

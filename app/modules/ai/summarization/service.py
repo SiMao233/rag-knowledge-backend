@@ -58,10 +58,8 @@ from app.modules.ai.summarization.repository import (
     ConversationSummaryRepository,
     utcnow,
 )
-from app.modules.ai.summarization.trigger import pair_complete_turns
+from app.modules.ai.summarization.trigger import pair_complete_turns, summary_load_limit
 
-# 每轮消息最多占 2 条；再乘 2 的余量容忍 pending user / 孤立 assistant
-_LOAD_MESSAGES_PER_TURN = 4
 # 单轮巡检最多处理的摘要行数
 _RECOVER_BATCH = 100
 
@@ -513,9 +511,7 @@ async def _run(
         version = record.summary_version
         state.version = version
 
-        load_limit = (
-            settings.ai_summary_max_batches_per_run * settings.ai_summary_batch_max_turns * _LOAD_MESSAGES_PER_TURN
-        )
+        load_limit = summary_load_limit(settings)
         messages = await MessageRepository(db).list_after(conv_id, covered_id, limit=load_limit)
         if messages is None:
             raise SummaryInputError("cursor_not_found")

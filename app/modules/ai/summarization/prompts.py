@@ -115,16 +115,27 @@ def build_summary_prompt(
     existing_summary: str | None,
     turns: Sequence[Turn],
     pending_users: Sequence[SummaryMessage] = (),
+    *,
+    rendered_turns: str | None = None,
+    rendered_pending: str | None = None,
 ) -> str:
     summary = (existing_summary or "").strip() or "（无，首次生成）"
-    rendered = "\n\n".join(render_turn(turn) for turn in turns)
+    rendered = (
+        rendered_turns
+        if rendered_turns is not None
+        else "\n\n".join(render_turn(turn) for turn in turns)
+    )
+    pending = (
+        rendered_pending
+        if rendered_pending is not None
+        else "\n\n".join(f"用户: {message.content}" for message in pending_users)
+    )
     # 使用 f-string 而非 str.format：提示词/对话里出现裸露花括号不会触发 KeyError
     parts = [
         f"已有摘要：\n{summary}",
         f"新增对话：\n{rendered}",
     ]
-    if pending_users:
-        pending = "\n\n".join(f"用户: {message.content}" for message in pending_users)
+    if pending:
         parts.append(
             "未完成的用户请求（没有助手回复，只能作为未解决问题/待办事项参考）：\n"
             f"{pending}"

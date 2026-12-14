@@ -331,10 +331,16 @@ def plan_summary_batches(
     batches: list[SummaryBatch] = []
     current: list[Turn] = []
     current_tokens = 0
-    for index, turn in enumerate(items):
+    for turn in items:
         tokens = _count_turn(turn, counter)
         if tokens > budget.history_budget:
-            raise SummaryOversizedTurnError(index, tokens, budget.history_budget)
+            # 超大 Turn 单独成批，生成时按预算截断渲染文本；不因单轮过大卡死游标。
+            if current:
+                batches.append(SummaryBatch(tuple(current), current_tokens))
+                current = []
+                current_tokens = 0
+            batches.append(SummaryBatch((turn,), budget.history_budget))
+            continue
         if current and (current_tokens + tokens > budget.history_budget or len(current) >= budget.max_turns):
             batches.append(SummaryBatch(tuple(current), current_tokens))
             current = []
@@ -467,6 +473,106 @@ def _merge_usage(left: SummaryUsage, right: SummaryUsage) -> SummaryUsage:
     )
 
 
+_TRUNCATED_MARKER = "\n…（内容过长，已截断）"
+
+
+def _render_turns_with_budget(
+    turns: Sequence[Turn], *, max_tokens: int, counter: TokenCounter
+) -> str:
+    """渲染一批 Turn；超出预算时保留可放入的前缀并标注截断。"""
+    rendered = "\n\n".join(render_turn(turn) for turn in turns)
+    original_tokens = counter.count_text(rendered)
+    if original_tokens <= max_tokens:
+        return rendered
+
+    marker_tokens = counter.count_text(_TRUNCATED_MARKER)
+    if marker_tokens > max_tokens:
+        # 连截断标记都放不下：保留可分类错误，交由 Worker 记录。
+        raise SummaryOversizedTurnError(0, original_tokens, max_tokens)
+
+    lo, hi = 0, len(rendered)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if counter.count_text(rendered[:mid] + _TRUNCATED_MARKER) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    kept_tokens = counter.count_text(rendered[:lo] + _TRUNCATED_MARKER)
+    logger.bind(
+        event="ai_summary.turn_truncated",
+        original_tokens=original_tokens,
+        kept_tokens=kept_tokens,
+    ).warning(
+        "摘要输入超出预算，已截断 original_tokens={} kept_tokens={}",
+        original_tokens,
+        kept_tokens,
+    )
+    return rendered[:lo] + _TRUNCATED_MARKER
+
+
+def _fit_pending_users(
+    pending_users: Sequence[SummaryMessage],
+    *,
+    summary: str,
+    batch: SummaryBatch,
+    rendered_turns: str,
+    budget: SummaryBudget,
+    counter: TokenCounter,
+) -> str:
+    """把 pending 段截断到 prompt 剩余预算；连标记都放不下时整段省略。
+
+    pending 只是「未完成请求」的待办线索，不进入覆盖账本；省略不影响提交游标，
+    但能避免单条超长 user 消息让该会话摘要永久 INVALID_BUDGET。
+    """
+    text = "\n\n".join(f"用户: {message.content}" for message in pending_users)
+
+    def request_tokens(pending: str) -> int:
+        prompt = build_summary_prompt(
+            summary or None,
+            batch.turns,
+            rendered_turns=rendered_turns,
+            rendered_pending=pending,
+        )
+        return counter.count_request(
+            system_text=SUMMARY_SYSTEM_PROMPT,
+            messages=[HumanMessage(content=prompt)],
+            tools=(),
+        )
+
+    if request_tokens(text) <= budget.input_limit:
+        return text
+
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if request_tokens(text[:mid] + _TRUNCATED_MARKER) <= budget.input_limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    kept = text[:lo] + _TRUNCATED_MARKER
+    if request_tokens(kept) > budget.input_limit:
+        logger.bind(
+            event="ai_summary.pending_dropped",
+            pending_count=len(pending_users),
+        ).warning(
+            "摘要 prompt 剩余预算放不下 pending 段，已省略 pending_count={}",
+            len(pending_users),
+        )
+        return ""
+    logger.bind(
+        event="ai_summary.pending_truncated",
+        pending_count=len(pending_users),
+        original_chars=len(text),
+        kept_chars=lo,
+    ).warning(
+        "摘要 pending 段超出预算，已截断 pending_count={} original_chars={} kept_chars={}",
+        len(pending_users),
+        len(text),
+        lo,
+    )
+    return kept
+
+
 async def generate_summary(
     llm: Any,
     existing_summary: str | None,
@@ -501,7 +607,28 @@ async def generate_summary(
         if before_batch is not None:
             await before_batch(index)
         batch_pending = pending_users if index == len(batches) - 1 else ()
-        prompt = build_summary_prompt(summary or None, batch.turns, batch_pending)
+        rendered_turns = _render_turns_with_budget(
+            batch.turns, max_tokens=budget.history_budget, counter=counter
+        )
+        rendered_pending = (
+            _fit_pending_users(
+                batch_pending,
+                summary=summary,
+                batch=batch,
+                rendered_turns=rendered_turns,
+                budget=budget,
+                counter=counter,
+            )
+            if batch_pending
+            else None
+        )
+        prompt = build_summary_prompt(
+            summary or None,
+            batch.turns,
+            batch_pending,
+            rendered_turns=rendered_turns,
+            rendered_pending=rendered_pending,
+        )
         request_tokens = counter.count_request(
             system_text=SUMMARY_SYSTEM_PROMPT,
             messages=[HumanMessage(content=prompt)],

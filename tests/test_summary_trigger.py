@@ -231,8 +231,14 @@ class _FakeMessageRepo:
     def __init__(self, db) -> None:
         self.db = db
 
-    async def list_after(self, conversation_id: UUID, cursor_message_id):
-        return _STATE["messages"]
+    async def list_after(
+        self, conversation_id: UUID, cursor_message_id, *, limit=None
+    ):
+        _STATE["limits"].append(limit)
+        messages = _STATE["messages"]
+        if messages is None or limit is None:
+            return messages
+        return messages[:limit]
 
 
 _STATE: dict = {}
@@ -245,6 +251,7 @@ def _reset_state() -> None:
         {
             "record": None,
             "messages": [],
+            "limits": [],
             "calls": [],
             "session": 0,
             "existing": None,
@@ -310,6 +317,28 @@ async def test_select_summary_target_selects_eligible_prefix(monkeypatch) -> Non
         _settings(ai_summary_trigger_turns=3, ai_summary_keep_recent_turns=2),
     )
     assert result == pairs[0][1].id
+
+
+async def test_select_summary_target_full_window_uses_window_without_full_scan(
+    monkeypatch,
+) -> None:
+    _patch_target_lookup(monkeypatch)
+    pairs = _pairs(20)
+    messages = [message for pair in pairs for message in pair]
+    _STATE["messages"] = messages
+    settings = _settings(
+        ai_summary_max_batches_per_run=1,
+        ai_summary_batch_max_turns=1,
+        ai_summary_trigger_turns=6,
+        ai_summary_keep_recent_turns=2,
+    )
+    # 触发窗口 = max(1*1*4, (6+2+1)*4) = 36 条；多读一条判断还有后续。
+    result = await select_summary_target(
+        SimpleNamespace(), CONV_ID, messages[-1].id, settings
+    )
+    assert _STATE["limits"] == [37]
+    window_pairs = pairs[: 36 // 2]
+    assert result == window_pairs[-2 - 1][1].id
 
 
 # ---- 4. request_summary 决策矩阵与事务顺序 ----

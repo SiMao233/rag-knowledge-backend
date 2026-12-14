@@ -412,17 +412,9 @@ class ContextBudgetMiddleware(AgentMiddleware):
             event="ai_context.guard.detail",
             request_id=self.request_id,
         ).debug(
-            "模型请求明细 system={} messages={} tools={} budget={}",
-            request.system_message.content if request.system_message else None,
-            [
-                {
-                    "type": type(message).__name__,
-                    "content": message.content,
-                    "tool_calls": getattr(message, "tool_calls", None),
-                    "tool_call_id": getattr(message, "tool_call_id", None),
-                }
-                for message in budget.messages
-            ],
+            "模型请求明细 system_chars={} message_count={} tools={} budget={}",
+            len(str(request.system_message.content)) if request.system_message else 0,
+            len(budget.messages),
             [getattr(tool, "name", type(tool).__name__) for tool in request.tools or []],
             budget.as_dict(),
         )

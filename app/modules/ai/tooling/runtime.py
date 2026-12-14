@@ -136,11 +136,6 @@ class ToolOutputBudgetMiddleware(AgentMiddleware):
                 committed.tokens,
                 committed.remaining_tokens,
             )
-            logger.bind(event="ai_tool.output_budget.detail").debug(
-                "工具结果截断明细 original={!r} kept={!r}",
-                result.content,
-                committed.text,
-            )
         if committed.text == result.content:
             return result
         return result.model_copy(update={"content": committed.text})

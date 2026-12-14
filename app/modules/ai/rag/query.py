@@ -304,8 +304,8 @@ class LlmQueryRewriter:
                 "Query Rewrite 输入超出模型窗口，回退原问题 原问题={}", query
             )
             return _identity(query, RewriteSource.FAILURE)
-        logger.bind(event="ai_query_rewrite.prompt").debug(
-            "Query Rewrite 输入 prompt={}", prompt
+        logger.bind(event="ai_query_rewrite.prompt", prompt_chars=len(prompt)).debug(
+            "Query Rewrite 输入 chars={}", len(prompt)
         )
         messages = [HumanMessage(content=prompt)]
         response = await self._llm.ainvoke(messages)
@@ -313,9 +313,11 @@ class LlmQueryRewriter:
 
         raw = chunk_text(response)
         cleaned = sanitize_rewrite(raw, query)
-        logger.bind(event="ai_query_rewrite.output").debug(
-            "Query Rewrite 输出 raw={!r} cleaned={!r}", raw, cleaned
-        )
+        logger.bind(
+            event="ai_query_rewrite.output",
+            raw_chars=len(raw),
+            cleaned_valid=cleaned is not None,
+        ).debug("Query Rewrite 输出 chars={} valid={}", len(raw), cleaned is not None)
         if cleaned is None:
             logger.warning(
                 "Query Rewrite 输出非法，回退原问题 原问题={} 原始输出={!r}", query, raw
