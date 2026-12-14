@@ -15,7 +15,9 @@ from app.modules.ai.chat.context.guard import (
     ContextOverflowError,
     ModelRequestBudget,
     check_model_request,
+    final_summary_usage,
     guard_messages,
+    starts_with_summary_turn,
 )
 from app.modules.ai.chat.context.history import HistoryFit, fit_history
 from app.modules.ai.chat.context.policy import resolve_context_policy
@@ -45,9 +47,11 @@ __all__ = [
     "WindowSource",
     "default_token_counter",
     "check_model_request",
+    "final_summary_usage",
     "fit_history",
     "fit_hits",
     "guard_messages",
     "plan_context",
     "resolve_context_policy",
+    "starts_with_summary_turn",
 ]

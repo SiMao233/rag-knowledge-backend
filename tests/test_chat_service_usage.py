@@ -8,6 +8,7 @@ import pytest
 
 from app.core.exceptions import BizError
 from app.modules.ai.chat.service import AiChatService
+from app.modules.ai.conversation.service import ChatTurnContext
 
 
 class _FailingLlm:
@@ -32,7 +33,11 @@ async def test_sync_chat_failure_records_usage(monkeypatch: pytest.MonkeyPatch) 
     service._load_agent_config = AsyncMock(
         return_value=(agent, {"tools": [], "knowledge_ids": []})
     )
-    service._resolve_conversation = AsyncMock(return_value=(None, [], None))
+    service._resolve_conversation = AsyncMock(
+        return_value=ChatTurnContext(
+            conversation_id=None, history=[], user_message_id=None
+        )
+    )
     service._build_llm = AsyncMock(return_value=runtime)
 
     record = AsyncMock()

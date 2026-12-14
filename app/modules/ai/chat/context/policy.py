@@ -204,6 +204,7 @@ def resolve_context_policy(
         max_tool_output_chars=settings.ai_context_max_tool_output_chars,
         tools_enabled=tools_enabled,
         config_valid=config_valid,
+        summary_max_tokens=settings.ai_context_summary_max_tokens,
     )
 
     log = logger.bind(
@@ -221,6 +222,7 @@ def resolve_context_policy(
         tool_max_calls=tool_max_calls,
         tool_result_max_tokens=tool_result_max_tokens,
         tool_result_reserve_tokens=tool_result_reserve_tokens,
+        summary_max_tokens=settings.ai_context_summary_max_tokens,
         config_valid=config_valid,
         clamped=sorted(set(clamped)),
     )

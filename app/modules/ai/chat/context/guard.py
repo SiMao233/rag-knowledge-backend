@@ -4,6 +4,7 @@
 HumanMessage”猜测边界。只有边界之前、且工具调用链完整的 Turn 才允许裁剪。
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NotRequired
 
@@ -25,6 +26,7 @@ from app.modules.ai.chat.context.estimator import (
     default_token_counter,
 )
 from app.modules.ai.chat.context.types import ContextOverflowReason, ContextPolicy
+from app.modules.ai.summary_context import SUMMARY_HISTORY_MARKER
 
 
 class ContextBudgetState(AgentState[Any]):
@@ -73,6 +75,37 @@ class ModelRequestBudget:
                 self.overflow_reason.value if self.overflow_reason is not None else None
             ),
         }
+
+
+def starts_with_summary_turn(messages: Sequence[BaseMessage]) -> bool:
+    """摘要 Turn 固定在历史第一位；用首条消息判断它是否还在最终请求里。"""
+    return (
+        bool(messages)
+        and isinstance(messages[0], HumanMessage)
+        and messages[0].content == SUMMARY_HISTORY_MARKER
+    )
+
+
+def final_summary_usage(
+    summary_planned: bool,
+    records: Sequence[ModelRequestBudget],
+) -> tuple[bool, bool]:
+    """返回 (summary_used, summary_trimmed)，复用现有 ModelRequest 记录。
+
+    - 只看 overflow_reason is None 的记录（真正发起的模型请求）；
+    - 取最后一条真正执行的请求；
+    - 摘要 Turn 固定在历史第一位，检查首条消息即可。
+    """
+    if not summary_planned:
+        return False, False
+    actual = next(
+        (record for record in reversed(records) if record.overflow_reason is None),
+        None,
+    )
+    if actual is None:
+        return False, False
+    used = starts_with_summary_turn(actual.messages)
+    return used, not used
 
 
 class ContextOverflowError(AppError):

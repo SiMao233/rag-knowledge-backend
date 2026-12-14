@@ -9,12 +9,15 @@
 依赖方向单向：chat → conversation。
 """
 
+from dataclasses import dataclass
 from uuid import UUID
 
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.pagination import PageParams, PageResult
 from app.core.config import get_settings
+from app.core.database import AsyncSessionLocal
 from app.core.exceptions import BizError, NotFoundError
 from app.modules.agent.management.repository import AgentRepository
 from app.modules.ai.conversation.schema import (
@@ -26,6 +29,29 @@ from app.modules.ai.conversation.schema import (
 from app.modules.ai.model import AiConversation, AiMessage
 from app.modules.ai.repository import ConversationRepository, MessageRepository
 from app.modules.ai.steps import AiStepOut, build_timeline
+from app.modules.ai.summarization.repository import ConversationSummaryRepository
+from app.modules.ai.summary_context import (
+    SummaryContext,
+    SummaryFallbackReason,
+    is_complete_turn_assistant,
+    split_by_cursor,
+)
+
+# 全量消息加载的告警阈值：仅用于观测长会话性能债，不改变行为。
+_LARGE_CONVERSATION_MESSAGES = 500
+
+
+@dataclass(frozen=True)
+class ChatTurnContext:
+    """一次聊天请求所需的会话/历史/摘要纯数据快照。"""
+
+    conversation_id: UUID | None
+    history: list[tuple[str, str]]  # 完整最近 N 轮，回退 + 查询改写用
+    user_message_id: UUID | None
+    summary: SummaryContext | None = None
+    # 游标之后的最近 N 轮；无摘要时 None
+    post_summary_history: list[tuple[str, str]] | None = None
+    summary_fallback_reason: str | None = None
 
 
 class ConversationService:
@@ -114,10 +140,10 @@ class ConversationService:
         user_id: UUID,
         session_id: UUID | None,
         user_input: str,
-    ) -> tuple[UUID, list[tuple[str, str]], UUID]:
+    ) -> ChatTurnContext:
         """解析会话：复用（校验归属）或新建，落库 user 消息。
 
-        返回 (conv_id, history, user_message_id)；user_message_id 供审计关联。
+        返回 ChatTurnContext；摘要加载是只读旁路，失败回退完整原始历史。
         """
         if session_id is not None:
             conv = await self.conv_repo.get_by_id(session_id)
@@ -127,7 +153,10 @@ class ConversationService:
                 raise BizError("会话不属于该 Agent")
             if conv.user_id != user_id:
                 raise BizError("会话不属于当前用户")
-            history = await self.load_history(session_id)
+            messages = await self.msg_repo.list_by_conversation(session_id)
+            history, post, summary, reason = await self._load_history_with_summary(
+                session_id, messages
+            )
         else:
             conv = AiConversation(
                 agent_id=agent_id,
@@ -137,18 +166,103 @@ class ConversationService:
             )
             conv = await self.conv_repo.create(conv)
             session_id = conv.id
-            history = []
+            history, post, summary, reason = [], None, None, None
         user_message = await self.msg_repo.create(
             AiMessage(conversation_id=session_id, role="user", content=user_input)
         )
-        return session_id, history, user_message.id
+        return ChatTurnContext(
+            conversation_id=session_id,
+            history=history,
+            user_message_id=user_message.id,
+            summary=summary,
+            post_summary_history=post,
+            summary_fallback_reason=reason,
+        )
 
-    async def load_history(self, conversation_id: UUID) -> list[tuple[str, str]]:
-        """加载最近 N 轮历史（user/assistant 对），供多轮上下文组装。"""
-        messages = await self.msg_repo.list_by_conversation(conversation_id)
-        max_rounds = get_settings().ai_max_history_rounds
-        recent = messages[-(max_rounds * 2):]
-        return [(m.role, m.content) for m in recent]
+    async def _load_history_with_summary(
+        self, conversation_id: UUID, messages: list[AiMessage]
+    ) -> tuple[
+        list[tuple[str, str]],
+        list[tuple[str, str]] | None,
+        SummaryContext | None,
+        str | None,
+    ]:
+        """加载最近 N 轮历史；摘要可用时额外返回游标后的最近 N 轮。"""
+        settings = get_settings()
+        limit = settings.ai_max_history_rounds * 2
+        # shortcut: list_by_conversation() 无 LIMIT，长会话全量加载；后续改为
+        # “先定位游标/最近窗口再取子集”，并评估分页与索引。当前仅告警不阻断。
+        logger.bind(
+            event="ai_context.history.loaded",
+            conversation_id=conversation_id,
+            message_count=len(messages),
+            window=limit,
+            summary_enabled=settings.ai_summary_enabled,
+        ).debug(
+            "聊天历史已加载 conversation={} messages={}",
+            conversation_id,
+            len(messages),
+        )
+        if len(messages) > _LARGE_CONVERSATION_MESSAGES:
+            logger.bind(
+                event="ai_context.history.large",
+                conversation_id=conversation_id,
+                message_count=len(messages),
+            ).warning(
+                "长会话全量加载 conversation={} messages={}",
+                conversation_id,
+                len(messages),
+            )
+
+        full = [(m.role, m.content) for m in messages[-limit:]]
+        if not settings.ai_summary_enabled:
+            return full, None, None, None
+
+        summary, reason = await self._load_summary(conversation_id)
+        if summary is None:
+            return full, None, None, reason
+
+        covered, uncovered = split_by_cursor(messages, summary.covered_message_id)
+        if not covered:
+            return full, None, None, SummaryFallbackReason.CURSOR_UNKNOWN.value
+        if not is_complete_turn_assistant(messages, len(covered) - 1):
+            return full, None, None, SummaryFallbackReason.CURSOR_INVALID.value
+
+        post = [(m.role, m.content) for m in uncovered[-limit:]]
+        return full, post, summary, None
+
+    async def _load_summary(
+        self, conversation_id: UUID
+    ) -> tuple[SummaryContext | None, str | None]:
+        """独立只读 Session 读取已提交摘要；失败只影响旁路，不污染请求 Session。"""
+        try:
+            async with AsyncSessionLocal() as db:
+                record = await ConversationSummaryRepository(db).get_by_conversation(
+                    conversation_id
+                )
+                if record is None:
+                    return None, SummaryFallbackReason.MISSING.value
+                content = record.summary_content or ""
+                if not content.strip():
+                    return None, SummaryFallbackReason.EMPTY.value
+                if record.covered_through_message_id is None:
+                    return None, SummaryFallbackReason.CURSOR_MISSING.value
+                return (
+                    SummaryContext(
+                        content=content,
+                        version=record.summary_version,
+                        covered_message_id=record.covered_through_message_id,
+                        covered_message_count=record.covered_message_count,
+                        stored_token_count=record.summary_token_count,
+                    ),
+                    None,
+                )
+        except Exception:  # noqa: BLE001 - 摘要读取是旁路能力
+            logger.bind(
+                event="ai_summary.context.load_failed",
+                conversation_id=conversation_id,
+            ).exception("摘要读取失败，回退原始历史")
+            return None, SummaryFallbackReason.LOAD_ERROR.value
 
     async def save_assistant_message(
         self,

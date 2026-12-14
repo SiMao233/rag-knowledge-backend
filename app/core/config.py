@@ -130,6 +130,8 @@ class Settings(BaseSettings):
     ai_context_rag_max_tokens: int = Field(default=4000, gt=0)
     # 单条历史消息字符上限
     ai_context_max_message_chars: int = Field(default=2000, gt=0)
+    # 会话摘要注入上下文：摘要块（标记 + 正文）Token 上限；超限丢弃摘要并回退完整历史
+    ai_context_summary_max_tokens: int = Field(default=2560, gt=0)
 
     # ---- AI 对话审计（ai_chat_audit）----
     # 总开关：关闭后不创建/更新审计记录，聊天行为完全不变

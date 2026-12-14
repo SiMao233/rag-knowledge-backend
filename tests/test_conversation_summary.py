@@ -4,10 +4,10 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import UniqueConstraint
 from sqlalchemy.dialects import mysql
 
-from app.modules.ai.chat.context.summary import split_by_cursor
 from app.modules.ai.model import AiMessage
 from app.modules.ai.summarization.model import (
     AiConversationSummary,
@@ -20,6 +20,11 @@ from app.modules.ai.summarization.repository import (
     can_renew_lease,
     can_write,
     is_after,
+)
+from app.modules.ai.summarization.trigger import pair_complete_turns
+from app.modules.ai.summary_context import (
+    is_complete_turn_assistant,
+    split_by_cursor,
 )
 
 NOW = datetime(2026, 1, 1, 12, 0, 0)
@@ -250,6 +255,41 @@ def test_split_does_not_reorder_messages() -> None:
     messages = [_Message(uuid4()) for _ in range(3)]
     _, remaining = split_by_cursor(messages, messages[0].id)
     assert remaining == messages[1:]
+
+
+# ---- 阶段 5.5：游标完整 Turn 边界与 5.4 配对规则一致 ----
+
+
+class _RoledMessage:
+    def __init__(self, role: str) -> None:
+        self.id = uuid4()
+        self.role = role
+        self.content = role
+
+
+@pytest.mark.parametrize(
+    ("roles", "cursor_index"),
+    [
+        (("user", "assistant"), 1),
+        (("user", "user", "assistant"), 2),
+        (("assistant", "user", "assistant"), 2),
+        (("user", "tool", "assistant"), 2),
+        (("assistant",), 0),
+        (("user", "assistant", "assistant"), 2),
+        (("user", "assistant", "assistant", "user", "assistant"), 2),
+        (("user", "user", "assistant", "assistant"), 3),
+        (("user", "assistant", "user"), 2),
+    ],
+)
+def test_cursor_boundary_matches_worker_pairing(
+    roles: tuple[str, ...], cursor_index: int
+) -> None:
+    messages = [_RoledMessage(role) for role in roles]
+    prefix = messages[: cursor_index + 1]
+    selection = pair_complete_turns(prefix)
+    expected = bool(selection.pairs) and selection.pairs[-1][1] is messages[cursor_index]
+
+    assert is_complete_turn_assistant(messages, cursor_index) is expected
 
 
 # ---- Repository 写方法与并发接管 ----

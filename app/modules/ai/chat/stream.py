@@ -54,6 +54,7 @@ from app.modules.ai.chat.context import (
     ContextPlan,
     ContextPolicy,
     ModelRequestBudget,
+    final_summary_usage,
     guard_messages,
     plan_context,
     resolve_context_policy,
@@ -105,6 +106,7 @@ from app.modules.ai.rag.grounding import (
 from app.modules.ai.rag.query import apply_query_rewrite
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
+from app.modules.ai.summary_context import SUMMARY_FALLBACK_WARN_REASONS
 from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL, tool_capability
 from app.modules.ai.tooling.runtime import (
     ToolContext,
@@ -547,6 +549,9 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 grounding=grounding,
                 no_evidence_note=no_evidence_note,
                 start=start,
+                summary=ctx.summary,
+                post_summary_history=ctx.post_summary_history,
+                summary_fallback_reason=ctx.summary_fallback_reason,
             )
             history = plan.history
             hits = list(plan.hits)
@@ -574,6 +579,21 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 plan.hits,
                 plan.sources,
             )
+            if plan.stats.summary_fallback_reason in SUMMARY_FALLBACK_WARN_REASONS:
+                logger.bind(
+                    event="ai_context.summary.fallback",
+                    request_id=ctx.request_id,
+                    conversation_id=ctx.conv_id,
+                    reason=plan.stats.summary_fallback_reason,
+                    summary_version=plan.stats.summary_version,
+                    summary_stored_tokens=(
+                        ctx.summary.stored_token_count if ctx.summary else None
+                    ),
+                    summary_max_tokens=policy.summary_max_tokens,
+                ).warning(
+                    "摘要未进入上下文，回退原始历史 reason={}",
+                    plan.stats.summary_fallback_reason,
+                )
             if plan.overflow_reason is not None:
                 plan_error = ContextOverflowError(plan.overflow_reason)
 
@@ -769,6 +789,15 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                 try:
                     with anyio.fail_after(step_timeout_s):
                         audit = ChatAuditPayload.from_context(ctx)
+                        context_stats = (
+                            plan.stats_dict() if plan is not None else None
+                        )
+                        if context_stats is not None:
+                            used, trimmed = final_summary_usage(
+                                plan.stats.summary_planned, guard_records
+                            )
+                            context_stats["summary_used"] = used
+                            context_stats["summary_trimmed"] = trimmed
                         snapshot, audit_steps = _audit_content(
                             ctx,
                             context=context,
@@ -782,9 +811,7 @@ async def stream_chat(ctx: ChatStreamContext) -> AsyncIterator[StreamEvent]:
                             abstain=abstain,
                             steps=collector.steps,
                             tool_inputs=tool_inputs,
-                            context_stats=(
-                                plan.stats_dict() if plan is not None else None
-                            ),
+                            context_stats=context_stats,
                             guard_stats=(
                                 [record.as_dict() for record in guard_records]
                                 if guard_records

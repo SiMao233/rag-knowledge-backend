@@ -25,6 +25,7 @@ from app.modules.ai.chat.messages import (
 )
 from app.modules.ai.chat.runtime import KNOWLEDGE_TOOL, ChatStreamContext, LlmRuntime
 from app.modules.ai.chat.service import AiChatService
+from app.modules.ai.conversation.service import ChatTurnContext
 from app.modules.ai.rag.grounding import (
     NO_EVIDENCE_TOOL_TEXT,
     EvidenceReason,
@@ -968,7 +969,7 @@ async def _run_sync(
         return SimpleNamespace(name="A", organization_id=None), resolved_config
 
     async def fake_resolve(_agent_id, _user_input, _user_id, _session_id):
-        return None, [], None
+        return ChatTurnContext(conversation_id=None, history=[], user_message_id=None)
 
     async def fake_start(_payload):
         return None

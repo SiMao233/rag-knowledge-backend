@@ -20,6 +20,7 @@ from uuid import UUID
 from langchain_openai import ChatOpenAI
 
 from app.common.enums import CapabilityCode
+from app.modules.ai.summary_context import SummaryContext
 
 # ---- 共享常量（stream 与 service 两条路径口径一致）----
 
@@ -219,6 +220,10 @@ class ChatStreamContext:
     config: dict
     history: list[tuple[str, str]]
     user_input: str
+    # 阶段 5.5：摘要上下文（纯数据快照；None 表示未启用/不可用）
+    summary: SummaryContext | None = None
+    post_summary_history: list[tuple[str, str]] | None = None
+    summary_fallback_reason: str | None = None
     # 请求进入预检的时刻（perf_counter），用于计算 ttft_ms
     started_at: float = 0.0
     # ---- 用量统计维度快照（写入 ai_usage_record，避免统计时 JOIN / 源数据删除后失真）----

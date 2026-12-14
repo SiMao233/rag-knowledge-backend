@@ -61,6 +61,7 @@ from app.modules.ai.chat.context import (
     ContextPlan,
     ContextPolicy,
     ModelRequestBudget,
+    final_summary_usage,
     guard_messages,
     plan_context,
     resolve_context_policy,
@@ -86,7 +87,7 @@ from app.modules.ai.chat.runtime import (
 )
 from app.modules.ai.chat.schema import AiChatOut
 from app.modules.ai.chat.stream import persist_usage
-from app.modules.ai.conversation.service import ConversationService
+from app.modules.ai.conversation.service import ChatTurnContext, ConversationService
 from app.modules.ai.rag.grounding import (
     EvidenceAssessment,
     abstain_message,
@@ -101,6 +102,7 @@ from app.modules.ai.rag.query import apply_query_rewrite, build_rewrite_llm
 from app.modules.ai.rag.retrieval import build_sources, format_context, retrieve_hits
 from app.modules.ai.reasoning import ReasoningChatOpenAI
 from app.modules.ai.steps import AiStepOut, StepKind, build_timeline
+from app.modules.ai.summary_context import SUMMARY_FALLBACK_WARN_REASONS
 from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL, tool_capability
 from app.modules.ai.tooling.runtime import (
     ToolContext,
@@ -179,9 +181,12 @@ class AiChatService:
         user_agent = req_ctx.user_agent if req_ctx else None
 
         agent, config = await self._load_agent_config(agent_id)
-        conv_id, history, user_message_id = await self._resolve_conversation(
+        turn = await self._resolve_conversation(
             agent_id, user_input, user_id, session_id
         )
+        conv_id = turn.conversation_id
+        history = turn.history
+        user_message_id = turn.user_message_id
         started_at = time.perf_counter()
         runtime = await self._build_llm(agent, config, conv_id)
         llm, model_code = runtime.llm, runtime.model_code
@@ -283,6 +288,19 @@ class AiChatService:
             runtime, config, agent_id=agent_id, model_code=model_code
         )
         start = 0
+
+        def _context_stats() -> dict | None:
+            """计划统计 + 用 Guard 记录回填摘要实际使用情况。"""
+            if plan is None:
+                return None
+            data = plan.stats_dict()
+            used, trimmed = final_summary_usage(
+                plan.stats.summary_planned, guard_records
+            )
+            data["summary_used"] = used
+            data["summary_trimmed"] = trimmed
+            return data
+
         try:
             # 预检索：与流式路径保持一致 —— 只要绑定知识库就先检索并注入参考资料，
             # 避免工具模式下模型不调工具就"没检索直接答"；同时记录一条 retrieval 步骤。
@@ -320,6 +338,9 @@ class AiChatService:
                     grounding=grounding,
                     no_evidence_note=no_evidence_note,
                     start=start,
+                    summary=turn.summary,
+                    post_summary_history=turn.post_summary_history,
+                    summary_fallback_reason=turn.summary_fallback_reason,
                 )
                 history = plan.history
                 hits = list(plan.hits)
@@ -347,6 +368,24 @@ class AiChatService:
                     plan.hits,
                     plan.sources,
                 )
+                if (
+                    plan.stats.summary_fallback_reason
+                    in SUMMARY_FALLBACK_WARN_REASONS
+                ):
+                    logger.bind(
+                        event="ai_context.summary.fallback",
+                        request_id=request_id,
+                        conversation_id=conv_id,
+                        reason=plan.stats.summary_fallback_reason,
+                        summary_version=plan.stats.summary_version,
+                        summary_stored_tokens=(
+                            turn.summary.stored_token_count if turn.summary else None
+                        ),
+                        summary_max_tokens=policy.summary_max_tokens,
+                    ).warning(
+                        "摘要未进入上下文，回退原始历史 reason={}",
+                        plan.stats.summary_fallback_reason,
+                    )
 
             if config.get("knowledge_ids"):
                 # 拒答时把判定结论写进步骤摘要（与流式路径的文案一致）
@@ -488,7 +527,7 @@ class AiChatService:
                         abstain=abstain,
                         steps=steps,
                         tool_inputs=tool_inputs,
-                        context_stats=plan.stats_dict() if plan is not None else None,
+                        context_stats=_context_stats(),
                         guard_stats=(
                             [record.as_dict() for record in guard_records]
                             if guard_records
@@ -557,7 +596,7 @@ class AiChatService:
                     abstain=abstain,
                     steps=steps,
                     tool_inputs=tool_inputs,
-                    context_stats=plan.stats_dict() if plan is not None else None,
+                    context_stats=_context_stats(),
                     guard_stats=(
                         [record.as_dict() for record in guard_records]
                         if guard_records
@@ -666,9 +705,12 @@ class AiChatService:
         user_agent = req_ctx.user_agent if req_ctx else None
 
         agent, config = await self._load_agent_config(agent_id)
-        conv_id, history, user_message_id = await self._resolve_conversation(
+        turn = await self._resolve_conversation(
             agent_id, user_input, user_id, session_id
         )
+        conv_id = turn.conversation_id
+        history = turn.history
+        user_message_id = turn.user_message_id
         runtime = await self._build_llm(agent, config, conv_id)
         settings = get_settings()
         call_type = (
@@ -722,6 +764,9 @@ class AiChatService:
             llm=runtime.llm,
             config=config,
             history=history,
+            summary=turn.summary,
+            post_summary_history=turn.post_summary_history,
+            summary_fallback_reason=turn.summary_fallback_reason,
             user_input=user_input,
             started_at=started_at,
             # 用量统计维度快照（username 由 HTTP 层依赖补填）
@@ -773,10 +818,14 @@ class AiChatService:
         user_input: str,
         user_id: UUID | None,
         session_id: UUID | None,
-    ) -> tuple[UUID | None, list[tuple[str, str]], UUID | None]:
+    ) -> ChatTurnContext:
         """解析会话与多轮历史：有 user_id 时落库（复用/新建），无 user_id（测试运行）不落库。"""
         if user_id is None:
-            return session_id, [], None
+            return ChatTurnContext(
+                conversation_id=session_id,
+                history=[],
+                user_message_id=None,
+            )
         return await self.conv_service.resolve_for_chat(
             agent_id, user_id, session_id, user_input
         )

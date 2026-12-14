@@ -1,5 +1,7 @@
 """初始上下文预算分配与 ContextStats 口径。"""
 
+from uuid import uuid4
+
 from app.modules.ai.chat.context import (
     ContextOverflowReason,
     ContextPolicy,
@@ -13,6 +15,7 @@ from app.modules.ai.chat.context.estimator import (
     default_token_counter,
 )
 from app.modules.ai.chat.messages import compose_system_prompt
+from app.modules.ai.summary_context import SUMMARY_HISTORY_MARKER, SummaryContext
 
 
 def _policy(**overrides) -> ContextPolicy:
@@ -39,7 +42,15 @@ def _policy(**overrides) -> ContextPolicy:
     return ContextPolicy(**values)
 
 
-def _run(policy: ContextPolicy, *, history=None, hits=None, context_as_message=True, tools=()):
+def _run(
+    policy: ContextPolicy,
+    *,
+    history=None,
+    hits=None,
+    context_as_message=True,
+    tools=(),
+    **kwargs,
+):
     return plan_context(
         policy=policy,
         system_prompt="sys",
@@ -48,6 +59,17 @@ def _run(policy: ContextPolicy, *, history=None, hits=None, context_as_message=T
         hits=hits or [],
         tools=tools,
         context_as_message=context_as_message,
+        **kwargs,
+    )
+
+
+def _summary(content: str = "旧对话摘要") -> SummaryContext:
+    return SummaryContext(
+        content=content,
+        version=3,
+        covered_message_id=uuid4(),
+        covered_message_count=4,
+        stored_token_count=10,
     )
 
 
@@ -275,3 +297,153 @@ def test_system_and_user_overflow_reasons() -> None:
 
     assert system.overflow_reason is ContextOverflowReason.SYSTEM
     assert user.overflow_reason is ContextOverflowReason.INPUT
+
+
+# ---- 阶段 5.5：摘要预算与统计 ----
+
+
+def test_summary_turn_is_prepended_and_stats_break_down() -> None:
+    full = [
+        ("user", "old q"),
+        ("assistant", "old a"),
+        ("user", "new q"),
+        ("assistant", "new a"),
+    ]
+    post = [("user", "new q"), ("assistant", "new a")]
+    result = _run(
+        _policy(),
+        history=full,
+        summary=_summary(),
+        post_summary_history=post,
+    )
+    stats = result.stats
+
+    assert result.history[0] == ("user", SUMMARY_HISTORY_MARKER)
+    assert result.history[1] == ("assistant", "旧对话摘要")
+    assert ("user", "old q") not in result.history
+    assert result.history[2:] == post
+    assert stats.summary_planned is True
+    assert stats.summary_used is False  # 实际值由审计收尾回填
+    assert stats.summary_trimmed is False
+    assert stats.summary_version == 3
+    assert stats.summary_covered_message_count == 4
+    assert stats.summary_token_count > 0
+    assert stats.raw_history_message_count == 2
+    assert stats.raw_history_token_count == stats.history_tokens
+    assert stats.summary_fallback_reason is None
+    assert stats.estimated_input_tokens == (
+        stats.system_prompt_tokens
+        + stats.rag_tokens
+        + stats.user_input_tokens
+        + stats.history_tokens
+        + stats.summary_token_count
+        + stats.tool_schema_tokens
+        + stats.protocol_overhead_tokens
+    )
+
+
+def test_summary_over_cap_falls_back_to_full_history() -> None:
+    full = [
+        ("user", "old q"),
+        ("assistant", "old a"),
+        ("user", "new q"),
+        ("assistant", "new a"),
+    ]
+    result = _run(
+        _policy(summary_max_tokens=10),
+        history=full,
+        summary=_summary("s" * 100),
+        post_summary_history=full[2:],
+    )
+
+    assert SUMMARY_HISTORY_MARKER not in [content for _, content in result.history]
+    assert ("user", "old q") in result.history
+    assert result.stats.summary_planned is False
+    assert result.stats.summary_token_count == 0
+    assert result.stats.summary_version == 3
+    assert result.stats.summary_fallback_reason == "over_cap"
+
+
+def test_summary_over_budget_falls_back_to_full_history() -> None:
+    full = [
+        ("user", "old q"),
+        ("assistant", "old a"),
+        ("user", "new q"),
+        ("assistant", "new a"),
+    ]
+    result = _run(
+        _policy(context_window=300, summary_max_tokens=1000),
+        history=full,
+        summary=_summary("s" * 800),
+        post_summary_history=full[2:],
+    )
+
+    assert ("user", "old q") in result.history
+    assert result.stats.summary_planned is False
+    assert result.stats.summary_fallback_reason == "over_budget"
+    assert result.stats.estimated_input_tokens <= 300
+
+
+def test_history_turns_zero_disables_summary() -> None:
+    result = _run(
+        _policy(history_turns=0),
+        history=[("user", "old q"), ("assistant", "old a")],
+        summary=_summary(),
+        post_summary_history=[],
+    )
+
+    assert result.history == []
+    assert result.stats.summary_planned is False
+    assert result.stats.summary_fallback_reason == "history_disabled"
+
+
+def test_budget_disabled_includes_summary_without_token_trim() -> None:
+    full = [
+        ("user", "old q"),
+        ("assistant", "old a"),
+        ("user", "new q"),
+        ("assistant", "new a"),
+    ]
+    result = _run(
+        _policy(budget_enabled=False, context_window=10, summary_max_tokens=1000),
+        history=full,
+        summary=_summary(),
+        post_summary_history=full[2:],
+    )
+
+    assert result.history[0:2] == [
+        ("user", SUMMARY_HISTORY_MARKER),
+        ("assistant", "旧对话摘要"),
+    ]
+    assert ("user", "old q") not in result.history
+    assert result.stats.summary_planned is True
+    assert result.stats.over_by_tokens > 0
+
+
+def test_budget_disabled_still_caps_summary() -> None:
+    full = [("user", "old q"), ("assistant", "old a")]
+    result = _run(
+        _policy(budget_enabled=False, summary_max_tokens=1),
+        history=full,
+        summary=_summary("s" * 100),
+        post_summary_history=[],
+    )
+
+    assert result.history == full
+    assert result.stats.summary_planned is False
+    assert result.stats.summary_fallback_reason == "over_cap"
+
+
+def test_summary_block_is_not_truncated_by_message_chars() -> None:
+    content = "摘" * 100
+    result = _run(
+        _policy(max_message_chars=5),
+        history=[],
+        summary=_summary(content),
+        post_summary_history=[],
+    )
+
+    assert result.history == [
+        ("user", SUMMARY_HISTORY_MARKER),
+        ("assistant", content),
+    ]

@@ -1,5 +1,7 @@
 """Guard 的 Run 边界、完整 Turn 校验与中间件行为。"""
 
+from types import SimpleNamespace
+
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelRequest
@@ -13,7 +15,10 @@ from app.modules.ai.chat.context import (
     ContextPolicy,
     WindowSource,
     check_model_request,
+    final_summary_usage,
+    starts_with_summary_turn,
 )
+from app.modules.ai.summary_context import SUMMARY_HISTORY_MARKER
 
 
 def _policy(**overrides) -> ContextPolicy:
@@ -333,3 +338,54 @@ def test_current_complete_turn_is_not_trimmed_with_explicit_history_boundary() -
 
     assert budget.overflow_reason is ContextOverflowReason.ACTIVE_TURN
     assert budget.messages == messages[2:]
+
+
+# ---- 阶段 5.5：摘要 Turn 裁剪与实际使用判定 ----
+
+
+def test_summary_turn_is_trimmed_first() -> None:
+    messages = [
+        HumanMessage(content=SUMMARY_HISTORY_MARKER),
+        AIMessage(content="summary"),
+        *_history_turn("b"),
+        HumanMessage(content="current"),
+    ]
+    request = _request(messages, start=4)
+    budget = check_model_request(request, _policy(context_window=120))
+
+    assert budget.overflow_reason is None
+    assert budget.trimmed_turns == 1
+    assert not starts_with_summary_turn(budget.messages)
+    assert budget.messages[0].content == "b" * 100
+
+
+def test_starts_with_summary_turn_only_checks_first_message() -> None:
+    marker = HumanMessage(content=SUMMARY_HISTORY_MARKER)
+
+    assert starts_with_summary_turn([marker])
+    assert not starts_with_summary_turn(
+        [HumanMessage(content="question"), marker]
+    )
+    assert not starts_with_summary_turn([])
+
+
+def test_final_summary_usage_matrix() -> None:
+    marker = HumanMessage(content=SUMMARY_HISTORY_MARKER)
+    raw = HumanMessage(content="question")
+    overflow = ContextOverflowReason.INPUT
+
+    def record(messages, reason=None):
+        return SimpleNamespace(overflow_reason=reason, messages=messages)
+
+    assert final_summary_usage(False, [record([marker])]) == (False, False)
+    assert final_summary_usage(True, [record([marker])]) == (True, False)
+    assert final_summary_usage(True, [record([raw])]) == (False, True)
+    assert final_summary_usage(
+        True, [record([marker], reason=overflow)]
+    ) == (False, False)
+    assert final_summary_usage(
+        True, [record([marker]), record([raw])]
+    ) == (False, True)
+    assert final_summary_usage(
+        True, [record([marker]), record([marker], reason=overflow)]
+    ) == (True, False)

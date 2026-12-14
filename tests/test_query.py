@@ -20,6 +20,7 @@ from app.modules.ai.chat import service as service_module
 from app.modules.ai.chat import stream as stream_module
 from app.modules.ai.chat.runtime import ChatStreamContext, LlmRuntime
 from app.modules.ai.chat.service import AiChatService
+from app.modules.ai.conversation.service import ChatTurnContext
 from app.modules.ai.rag.query import (
     LLM,
     NOOP,
@@ -598,7 +599,9 @@ async def test_chat_sync_rewrites_query_for_retrieval_only(
         }
 
     async def fake_resolve(_agent_id, _user_input, _user_id, _session_id):
-        return None, list(REFUND_HISTORY), None
+        return ChatTurnContext(
+            conversation_id=None, history=list(REFUND_HISTORY), user_message_id=None
+        )
 
     async def fake_build(_agent, _config, _session_id=None):
         return LlmRuntime(llm=chat_llm, model_code="fake", rewrite_llm=rewrite)

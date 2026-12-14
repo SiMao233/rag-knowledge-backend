@@ -22,6 +22,7 @@ def context_settings():
         "ai_context_max_tool_calls",
         "ai_context_rag_max_tokens",
         "ai_context_max_message_chars",
+        "ai_context_summary_max_tokens",
         "ai_max_history_rounds",
     )
     saved = {key: getattr(settings, key) for key in keys}
@@ -216,3 +217,16 @@ def test_tool_result_reserve_is_clamped_to_one_third(context_settings) -> None:
 
     available = 16384 - 2048 - 1024 - 1500
     assert policy.tool_result_reserve_tokens == min(12000, available // 3)
+
+
+def test_policy_resolves_summary_max_tokens(context_settings) -> None:
+    context_settings.ai_context_summary_max_tokens = 1234
+    policy = resolve_context_policy(
+        config={},
+        model_context_window=32768,
+        raw_max_output_tokens=2048,
+        tools_enabled=False,
+        settings=context_settings,
+    )
+
+    assert policy.summary_max_tokens == 1234

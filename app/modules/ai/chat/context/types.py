@@ -63,6 +63,7 @@ class ContextPolicy:
     max_tool_output_chars: int
     tools_enabled: bool
     config_valid: bool = True
+    summary_max_tokens: int = 2560
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,15 @@ class ContextStats:
     history_messages: int = 0
     history_dropped_messages: int = 0
     history_truncated_messages: int = 0
+    summary_planned: bool = False
+    summary_used: bool = False
+    summary_trimmed: bool = False
+    summary_version: int = 0
+    summary_covered_message_count: int = 0
+    summary_token_count: int = 0
+    raw_history_message_count: int = 0
+    raw_history_token_count: int = 0
+    summary_fallback_reason: str | None = None
     rag_hits: int = 0
     rag_hits_kept: int = 0
     rag_truncated: bool = False

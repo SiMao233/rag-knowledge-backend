@@ -22,7 +22,9 @@ from app.modules.ai.chat.context import (
 from app.modules.ai.chat.context.estimator import default_token_counter
 from app.modules.ai.chat.runtime import ChatStreamContext
 from app.modules.ai.chat.service import AiChatService
+from app.modules.ai.conversation.service import ChatTurnContext
 from app.modules.ai.rag.query import LlmQueryRewriter, RewriteSource
+from app.modules.ai.summary_context import SUMMARY_HISTORY_MARKER, SummaryContext
 from app.modules.ai.tooling.registry import BUSINESS_DATA_QUERY_TOOL
 from app.modules.ai.tooling.runtime import (
     build_agent_middleware,
@@ -105,7 +107,11 @@ async def test_sync_overflow_blocks_model_and_reports_context_input(
             {"tools": [], "knowledge_ids": []},
         )
     )
-    service._resolve_conversation = AsyncMock(return_value=(None, [], None))
+    service._resolve_conversation = AsyncMock(
+        return_value=ChatTurnContext(
+            conversation_id=None, history=[], user_message_id=None
+        )
+    )
     service._build_llm = AsyncMock(return_value=_runtime(llm, policy))
 
     monkeypatch.setattr(service_module, "persist_usage", AsyncMock(return_value=None))
@@ -136,7 +142,11 @@ async def test_sync_long_history_is_trimmed_but_current_input_is_kept(
         ("user", "旧问题" * 100),
         ("assistant", "旧回答" * 100),
     ]
-    service._resolve_conversation = AsyncMock(return_value=(None, history, None))
+    service._resolve_conversation = AsyncMock(
+        return_value=ChatTurnContext(
+            conversation_id=None, history=history, user_message_id=None
+        )
+    )
     service._build_llm = AsyncMock(return_value=_runtime(llm, policy))
 
     monkeypatch.setattr(service_module, "persist_usage", AsyncMock(return_value=None))
@@ -367,3 +377,213 @@ async def test_build_llm_separates_model_window_from_output_limit(
     assert runtime.context_window == 100_000
     assert runtime.max_output_tokens == 8192
     assert runtime.llm.max_tokens == 8192
+
+
+# ---- 阶段 5.5：摘要接入同步 / SSE / 工具模式 ----
+
+
+def _summary_context() -> SummaryContext:
+    return SummaryContext(
+        content="较早摘要正文",
+        version=2,
+        covered_message_id=uuid4(),
+        covered_message_count=4,
+        stored_token_count=10,
+    )
+
+
+def _summary_history():
+    full = [
+        ("user", "旧问题"),
+        ("assistant", "旧回答"),
+        ("user", "新问题"),
+        ("assistant", "新回答"),
+    ]
+    return full, full[2:]
+
+
+@pytest.mark.asyncio
+async def test_sync_summary_is_injected_once_and_not_in_system_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _CountingLlm()
+    policy = _policy()
+    full, post = _summary_history()
+    service = AiChatService(db=None)  # type: ignore[arg-type]
+    service._load_agent_config = AsyncMock(
+        return_value=(
+            SimpleNamespace(name="a", organization_id=None, id=uuid4()),
+            {"tools": [], "knowledge_ids": []},
+        )
+    )
+    service._resolve_conversation = AsyncMock(
+        return_value=ChatTurnContext(
+            conversation_id=None,
+            history=full,
+            user_message_id=None,
+            summary=_summary_context(),
+            post_summary_history=post,
+        )
+    )
+    service._build_llm = AsyncMock(return_value=_runtime(llm, policy))
+    captured: dict = {}
+
+    async def capture(payload):
+        captured["payload"] = payload
+        return False
+
+    monkeypatch.setattr(service_module, "persist_usage", AsyncMock(return_value=None))
+    monkeypatch.setattr(service_module, "start_turn", AsyncMock(return_value=None))
+    monkeypatch.setattr(service_module, "finish_turn", capture)
+
+    out = await service.chat(uuid4(), "当前问题")
+
+    assert out.reply == "好的"
+    assert llm.messages[0].content == SUMMARY_HISTORY_MARKER
+    assert llm.messages[1].content == "较早摘要正文"
+    assert "旧问题" not in [message.content for message in llm.messages]
+    assert llm.messages[-1].content == "当前问题"
+    system_texts = [
+        message.content
+        for message in llm.messages
+        if type(message).__name__ == "SystemMessage"
+    ]
+    assert "较早摘要正文" not in system_texts
+
+    context = captured["payload"].prompt_snapshot["context"]
+    assert context["summary_planned"] is True
+    assert context["summary_used"] is True
+    assert context["summary_trimmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_stream_summary_is_injected_and_audit_marks_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _CountingLlm()
+    policy = _policy()
+    full, post = _summary_history()
+    ctx = ChatStreamContext(
+        agent_id=uuid4(),
+        conv_id=None,
+        model_code="fake",
+        llm=llm,
+        config={},
+        history=full,
+        user_input="当前问题",
+        started_at=time.perf_counter(),
+        context_policy=policy,
+        summary=_summary_context(),
+        post_summary_history=post,
+    )
+    captured: dict = {}
+
+    async def capture(payload):
+        captured["payload"] = payload
+        return False
+
+    monkeypatch.setattr(stream_module, "_save_reply", _noop)
+    monkeypatch.setattr(stream_module, "_record_usage", _noop)
+    monkeypatch.setattr(stream_module, "finish_turn", capture)
+
+    events = [event async for event in stream_module.stream_chat(ctx)]
+
+    assert [event.type for event in events] == ["meta", "delta", "done"]
+    assert llm.messages[0].content == SUMMARY_HISTORY_MARKER
+    assert llm.messages[1].content == "较早摘要正文"
+    assert "旧问题" not in [message.content for message in llm.messages]
+
+    context = captured["payload"].prompt_snapshot["context"]
+    assert context["summary_planned"] is True
+    assert context["summary_used"] is True
+    assert context["summary_trimmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_stream_summary_fallback_keeps_full_history_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _CountingLlm()
+    policy = _policy()
+    full, _ = _summary_history()
+    ctx = ChatStreamContext(
+        agent_id=uuid4(),
+        conv_id=None,
+        model_code="fake",
+        llm=llm,
+        config={},
+        history=full,
+        user_input="当前问题",
+        started_at=time.perf_counter(),
+        context_policy=policy,
+        summary_fallback_reason="cursor_unknown",
+    )
+    captured: dict = {}
+
+    async def capture(payload):
+        captured["payload"] = payload
+        return False
+
+    monkeypatch.setattr(stream_module, "_save_reply", _noop)
+    monkeypatch.setattr(stream_module, "_record_usage", _noop)
+    monkeypatch.setattr(stream_module, "finish_turn", capture)
+
+    events = [event async for event in stream_module.stream_chat(ctx)]
+
+    assert [event.type for event in events] == ["meta", "delta", "done"]
+    assert "旧问题" in [message.content for message in llm.messages]
+    context = captured["payload"].prompt_snapshot["context"]
+    assert context["summary_planned"] is False
+    assert context["summary_used"] is False
+    assert context["summary_fallback_reason"] == "cursor_unknown"
+
+
+@pytest.mark.asyncio
+async def test_stream_tool_mode_builds_summary_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _CountingLlm()
+    policy = _policy()
+    full, post = _summary_history()
+    ctx = ChatStreamContext(
+        agent_id=uuid4(),
+        conv_id=None,
+        model_code="fake",
+        llm=llm,
+        config={"tools": ["knowledge_retrieval"], "knowledge_ids": []},
+        history=full,
+        user_input="当前问题",
+        started_at=time.perf_counter(),
+        context_policy=policy,
+        summary=_summary_context(),
+        post_summary_history=post,
+    )
+    captured: dict = {}
+
+    async def fake_tool_mode(
+        _ctx, _tools, system_text, messages, middleware, *args, **kwargs
+    ):
+        captured["system_text"] = system_text
+        captured["messages"] = messages
+        captured["middleware"] = middleware
+        if False:
+            yield None
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(stream_module, "_stream_tool_mode", fake_tool_mode)
+    monkeypatch.setattr(stream_module, "_save_reply", noop)
+    monkeypatch.setattr(stream_module, "_record_usage", noop)
+    monkeypatch.setattr(stream_module, "finish_turn", noop)
+
+    events = [event async for event in stream_module.stream_chat(ctx)]
+
+    assert [event.type for event in events] == ["meta", "done"]
+    messages = captured["messages"]
+    assert sum(
+        1 for message in messages if message.content == SUMMARY_HISTORY_MARKER
+    ) == 1
+    assert messages[1].content == "较早摘要正文"
+    assert "较早摘要正文" not in captured["system_text"]
+    assert captured["middleware"][0].history_message_count == len(messages) - 1
