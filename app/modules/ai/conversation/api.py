@@ -20,6 +20,7 @@ from app.modules.ai.conversation.schema import (
     ConversationCreate,
     ConversationOut,
     ConversationQuery,
+    ConversationRename,
     MessageOut,
 )
 from app.modules.ai.conversation.service import ConversationService
@@ -79,6 +80,25 @@ async def get_conversation(
     service: Annotated[ConversationService, Depends(get_service)],
 ) -> ApiResponse[ConversationOut]:
     return success(data=await service.get_conversation(conversation_id, current.user_id))
+
+
+@router.put(
+    "/{conversation_id}",
+    response_model=ApiResponse[ConversationOut],
+    summary="修改会话名称",
+    dependencies=[Depends(require_permissions(PermissionCode.CONVERSATION_UPDATE))],
+)
+# 修改会话名称：重命名当前用户的会话
+async def rename_conversation(
+    conversation_id: UUID,
+    req: ConversationRename,
+    current: CurrentUserDep,
+    service: Annotated[ConversationService, Depends(get_service)],
+) -> ApiResponse[ConversationOut]:
+    return success(
+        data=await service.rename_conversation(conversation_id, req, current.user_id),
+        message="修改成功",
+    )
 
 
 @router.delete(

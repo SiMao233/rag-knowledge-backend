@@ -15,6 +15,12 @@ class ConversationCreate(ApiInModel):
     title: str | None = Field(default=None, max_length=255, description="会话标题（默认取首条消息）")
 
 
+class ConversationRename(ApiInModel):
+    """修改会话名称入参。"""
+
+    title: str = Field(min_length=1, max_length=255, description="会话标题")
+
+
 class ConversationOut(ApiOutModel):
     """会话出参。"""
 

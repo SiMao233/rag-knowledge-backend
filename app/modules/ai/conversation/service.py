@@ -24,6 +24,7 @@ from app.modules.ai.conversation.schema import (
     ConversationCreate,
     ConversationOut,
     ConversationQuery,
+    ConversationRename,
     MessageOut,
 )
 from app.modules.ai.model import AiConversation, AiMessage
@@ -96,6 +97,17 @@ class ConversationService:
         """查询会话详情（校验归属）。"""
         conv = await self.get_owned(conversation_id, user_id)
         return ConversationOut.model_validate(conv)
+
+    async def rename_conversation(
+        self, conversation_id: UUID, req: ConversationRename, user_id: UUID
+    ) -> ConversationOut:
+        """修改会话名称（校验归属）。"""
+        conv = await self.get_owned(conversation_id, user_id)
+        title = req.title.strip()
+        if not title:
+            raise BizError("会话名称不能为空")
+        conv.title = title
+        return ConversationOut.model_validate(await self.conv_repo.update(conv))
 
     async def delete_conversation(self, conversation_id: UUID, user_id: UUID) -> None:
         """删除会话（校验归属，消息级联删除）。"""

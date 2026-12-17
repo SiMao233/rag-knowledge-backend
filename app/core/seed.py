@@ -214,6 +214,7 @@ PERMISSION_TREE: list[dict] = [
                 "children": [
                     _btn(AiPermissionCode.CONVERSATION_LIST, "会话列表"),
                     _btn(AiPermissionCode.CONVERSATION_CREATE, "创建会话"),
+                    _btn(AiPermissionCode.CONVERSATION_UPDATE, "修改会话"),
                     _btn(AiPermissionCode.CONVERSATION_DELETE, "删除会话"),
                 ],
             },
